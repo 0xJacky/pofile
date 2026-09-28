@@ -49,6 +49,10 @@ func getPluralForm(forms []string, count int) string {
 // It may return an error if the key is not found or if there are issues with JSON processing.
 func (d Dict) Translate(key string, args ...any) (string, error) {
 	msgStr, ok := d[key]
+	// A msgid that also has contextual translations keeps its plain one under "".
+	if contexts, isContextual := msgStr.(Dict); isContextual {
+		msgStr, ok = contexts[""]
+	}
 	if !ok {
 		return key, &TranslateError{
 			Type:    "key_not_found",

@@ -274,12 +274,27 @@ func (p *Pofile) ToDict() (dict Dict) {
 			msgStrSlice = append(msgStrSlice, item.MsgStr...)
 			tmp = msgStrSlice
 		}
-		if item.Msgctxt != "" {
-			dict[item.MsgId] = make(Dict)
-			dict[item.MsgId].(Dict)[item.Msgctxt] = tmp
-		} else {
-			dict[item.MsgId] = tmp
-		}
+		dict.set(item.MsgId, item.Msgctxt, tmp)
 	}
 	return
+}
+
+// set stores a translation in the vue3-gettext layout. A msgid without any
+// context maps straight to its translation. Once a msgid has a context, it maps
+// to a Dict keyed by context, and the context-free translation lives under "".
+func (d Dict) set(msgId, msgctxt string, msgStr any) {
+	contexts, isContextual := d[msgId].(Dict)
+	if msgctxt == "" && !isContextual {
+		d[msgId] = msgStr
+		return
+	}
+
+	if !isContextual {
+		contexts = make(Dict)
+		if existing, ok := d[msgId]; ok {
+			contexts[""] = existing
+		}
+		d[msgId] = contexts
+	}
+	contexts[msgctxt] = msgStr
 }

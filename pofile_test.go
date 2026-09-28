@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestPofile(t *testing.T) {
@@ -124,4 +126,57 @@ func TestHeaderParsing(t *testing.T) {
 	}
 
 	fmt.Println("头部解析测试通过")
+}
+
+func TestToDictContext(t *testing.T) {
+	p, err := ParseText(`msgid ""
+msgstr ""
+"Language: zh_CN\n"
+
+msgid "Note"
+msgstr "注意"
+
+msgctxt "Access list rule"
+msgid "Note"
+msgstr "备注"
+
+msgctxt "Access list rule"
+msgid "Name"
+msgstr "名称"
+
+msgctxt "Menu"
+msgid "Name"
+msgstr "名字"
+
+msgid "Name"
+msgstr "姓名"
+
+msgctxt "Menu"
+msgid "Open"
+msgstr "打开"
+`)
+	assert.NoError(t, err)
+
+	dict := p.ToDict()
+
+	// The context-free entry comes first and must survive the contextual one.
+	assert.Equal(t, Dict{"": "注意", "Access list rule": "备注"}, dict["Note"])
+	// Contexts must not overwrite each other, and a later plain entry joins them.
+	assert.Equal(t, Dict{"Access list rule": "名称", "Menu": "名字", "": "姓名"}, dict["Name"])
+	// A msgid that only exists with a context has no "" entry.
+	assert.Equal(t, Dict{"Menu": "打开"}, dict["Open"])
+
+	result, err := dict.Translate("Note")
+	assert.NoError(t, err)
+	assert.Equal(t, "注意", result)
+
+	result, err = dict.Translate("Name")
+	assert.NoError(t, err)
+	assert.Equal(t, "姓名", result)
+
+	result, err = dict.Translate("Open")
+	var tErr *TranslateError
+	assert.ErrorAs(t, err, &tErr)
+	assert.Equal(t, "key_not_found", tErr.Type)
+	assert.Equal(t, "Open", result)
 }
