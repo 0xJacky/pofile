@@ -5,7 +5,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/0xJacky/pofile"
 
@@ -40,7 +39,7 @@ func buildFromDir(dir string) error {
 		if err != nil {
 			return err
 		}
-		if strings.Contains(info.Name(), ".po") {
+		if !info.IsDir() && filepath.Ext(path) == ".po" {
 			p, err := pofile.Parse(path)
 			if err != nil {
 				return err

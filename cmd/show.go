@@ -239,14 +239,19 @@ func (c *catalogs) pluralForms(byLang map[string]int) string {
 	return strings.Join(parts, ", ")
 }
 
-// projectRoot is the git repository that holds the catalog, or the current
-// directory when there is none.
+// projectRoot is the git repository that holds the catalog. Without one it
+// is the current directory when the catalog lies below it, as it does for a
+// command run inside a project, and else the directory of the catalog.
 func projectRoot(catalogPath string) string {
-	out, err := exec.Command("git", "-C", filepath.Dir(catalogPath), "rev-parse", "--show-toplevel").Output()
-	if err != nil {
+	dir := filepath.Dir(catalogPath)
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	if err == nil {
+		return strings.TrimSpace(string(out))
+	}
+	if filepath.IsLocal(catalogPath) {
 		return "."
 	}
-	return strings.TrimSpace(string(out))
+	return dir
 }
 
 // displayPath prints a path relative to the current directory when it lies

@@ -395,3 +395,24 @@ func TestLocations(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"src/a.vue:1", "src/b.vue:2", "src/c.vue:3"}, f.Entries[0].Locations())
 }
+
+func TestSaveWritesThroughASymbolicLink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "shared.po")
+	link := filepath.Join(dir, "de.po")
+	require.NoError(t, os.WriteFile(target, []byte(sample), 0o644))
+	require.NoError(t, os.Symlink("shared.po", link))
+
+	f, err := Load(link)
+	require.NoError(t, err)
+	_, err = f.SetTranslation(f.Entries[1], []string{"Öffnen"}, false)
+	require.NoError(t, err)
+	require.NoError(t, f.Save())
+
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink)
+	saved, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Contains(t, string(saved), "msgstr \"Öffnen\"")
+}

@@ -200,3 +200,26 @@ func TestFindLeavesOutWhatGitIgnores(t *testing.T) {
 
 	assert.Equal(t, []string{"src/app.ts:1"}, places(f, usage))
 }
+
+func TestFindSortsRecordedLines(t *testing.T) {
+	f := project(t, map[string]string{"a.ts": strings.Repeat("line\n", 60)})
+
+	// The text is not in the file, so the recorded lines are shown: each
+	// once and in the order of the file, whatever the order of the catalog.
+	usage := f.Find(Query{MsgID: "Changed since", Locations: []string{"a.ts:50", "a.ts:10", "a.ts:50"}}, 1, 10)
+
+	assert.Equal(t, []string{"a.ts:10", "a.ts:50"}, places(f, usage))
+	require.Len(t, usage.Snippets, 2)
+	assert.Equal(t, 9, usage.Snippets[0].Start)
+	assert.Len(t, usage.Snippets[1].Lines, 3)
+}
+
+func TestFindToleratesOddArguments(t *testing.T) {
+	f := project(t, map[string]string{"a.ts": "t('Save')\n"})
+
+	assert.Zero(t, f.Find(Query{MsgID: ""}, 1, 10).Total)
+
+	usage := f.Find(Query{MsgID: "Save"}, -3, -1)
+	assert.Equal(t, 1, usage.Total)
+	assert.Empty(t, usage.Snippets)
+}

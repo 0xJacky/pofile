@@ -45,6 +45,16 @@ func TestCheck(t *testing.T) {
 			name: "extra space", entry: &Entry{MsgID: "Name"}, msgstr: []string{"Name "},
 			want: []string{"whitespace (warning): leading or trailing space differs from the source text"},
 		},
+		{name: "reordered arguments", entry: &Entry{MsgID: "%s of %s, %d%%"}, msgstr: []string{"%2$s von %1$s, %[3]d%%"}},
+		{
+			name: "verb of another kind", entry: &Entry{MsgID: "%s of %s"}, msgstr: []string{"%1$d von %2$s"},
+			want: []string{"placeholder: %d not in the source text (it has: %s)"},
+		},
+		{name: "percent sign in a word", entry: &Entry{MsgID: "100% sure"}, msgstr: []string{"100%ig sicher"}},
+		{
+			name: "named placeholder in a text without any", entry: &Entry{MsgID: "100% sure"}, msgstr: []string{"{0}%ig sicher"},
+			want: []string{"placeholder: {0} not in the source text (it has: none)"},
+		},
 		{name: "plural form without the count", entry: plural, msgstr: []string{"eine Datei", "%{count} Dateien"}, nplurals: 2},
 		{
 			name: "too few plural forms", entry: plural, msgstr: []string{"%{count} Datei"}, nplurals: 2,

@@ -16,11 +16,15 @@ type Problem struct {
 	Warning bool
 }
 
-// placeholderPattern matches what a program fills in at run time: "%{name}",
-// "{name}", "{0}" and printf verbs such as "%s" or "%1$d". "%%" is matched so
-// that it is not read as the start of a verb.
-var placeholderPattern = regexp.MustCompile(
-	`%%|%\{[^}]*\}|\{\w[\w.]*\}|%(?:\d+\$|\[\d+\])?[-+#0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z)?[sdiuvqfgexXoct]`)
+// namePattern matches the placeholders that carry a name: "%{name}",
+// "{name}" and "{0}".
+var namePattern = regexp.MustCompile(`%\{[^}]*\}|\{\w[\w.]*\}`)
+
+// verbPattern matches printf verbs such as "%s", "%5.2f", "%1$d" and
+// "%[2]s". The position of the argument is kept out of the capture, because
+// a translation may reorder the arguments. "%%" is matched so that it is not
+// read as the start of a verb.
+var verbPattern = regexp.MustCompile(`%%|%(?:\d+\$|\[\d+\])?([-+#0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z)?[sdiuvqfgexXoct])`)
 
 // brokenPlaceholderPattern matches a "%{name}" whose percent sign was replaced
 // by a look-alike or separated from its brace.
@@ -53,12 +57,16 @@ func Check(e *Entry, msgstr []string, nplurals int) []Problem {
 		report("plural", "%d of %d plural forms are empty", empty, len(msgstr))
 	}
 
-	source := placeholders(e.MsgID + " " + e.MsgIDPlural)
+	// A percent sign in front of a letter is only a verb when the source
+	// text has verbs too. Elsewhere it is prose, as in "100%ig sicher".
+	sourceText := e.MsgID + " " + e.MsgIDPlural
+	withVerbs := len(placeholders(sourceText, true)) > len(placeholders(sourceText, false))
+	source := placeholders(sourceText, withVerbs)
 	for _, form := range msgstr {
 		if form == "" {
 			continue
 		}
-		used := placeholders(form)
+		used := placeholders(form, withVerbs)
 		if unknown := without(used, source); len(unknown) > 0 {
 			report("placeholder", "%s not in the source text (it has: %s)", strings.Join(unknown, " "), cmp.Or(strings.Join(source, " "), "none"))
 		}
@@ -88,15 +96,26 @@ func Check(e *Entry, msgstr []string, nplurals int) []Problem {
 	return problems
 }
 
-func placeholders(s string) []string {
-	// Most texts have none, and the pattern is slow to say so.
+// placeholders lists what a program fills into s at run time: the named
+// placeholders and, if asked for, the printf verbs without the position of
+// their argument.
+func placeholders(s string, withVerbs bool) []string {
+	// Most texts have none, and the patterns are slow to say so.
 	if !strings.ContainsAny(s, "%{") {
 		return nil
 	}
+	all := namePattern.FindAllString(s, -1)
+	if withVerbs {
+		for _, match := range verbPattern.FindAllStringSubmatch(namePattern.ReplaceAllString(s, ""), -1) {
+			if match[0] != "%%" {
+				all = append(all, "%"+match[1])
+			}
+		}
+	}
 	var found []string
-	for _, match := range placeholderPattern.FindAllString(s, -1) {
-		if match != "%%" && !slices.Contains(found, match) {
-			found = append(found, match)
+	for _, placeholder := range all {
+		if !slices.Contains(found, placeholder) {
+			found = append(found, placeholder)
 		}
 	}
 	return found

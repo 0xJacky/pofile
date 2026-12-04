@@ -92,6 +92,7 @@ type Query struct {
 // Find looks up the places that use a message and returns up to limit of
 // them, each with context lines of code above and below.
 func (f *Finder) Find(q Query, context, limit int) Usage {
+	context, limit = max(context, 0), max(limit, 0)
 	hits := withContext(f.hits(q), q)
 	usage := Usage{Total: len(hits)}
 
@@ -127,7 +128,7 @@ func (f *Finder) hits(q Query) []hit {
 	needles := spellings(q.MsgID)
 
 	var named []*file
-	var recorded []hit
+	recorded := map[*file][]int{}
 	for _, location := range q.Locations {
 		path, line := location, 0
 		if i := strings.LastIndex(location, ":"); i >= 0 {
@@ -143,15 +144,18 @@ func (f *Finder) hits(q Query) []hit {
 			named = append(named, source)
 		}
 		if line >= 1 && line <= len(source.lines) {
-			recorded = append(recorded, hit{file: source, line: line})
+			recorded[source] = append(recorded[source], line)
 		}
 	}
 
-	if hits := uses(named, needles); len(hits) > 0 {
-		return hits
+	hits := uses(named, needles)
+	if len(hits) == 0 {
+		for _, source := range named {
+			hits = appendHits(hits, source, sortedUnique(recorded[source]), false)
+		}
 	}
-	if len(recorded) > 0 {
-		return recorded
+	if len(hits) > 0 {
+		return hits
 	}
 	return uses(f.everyFile(), needles)
 }
@@ -221,6 +225,10 @@ func (h hit) names(msgctxt string) bool {
 // longer text.
 func occurrences(text string, needles []string) (whole, inside []int) {
 	for _, needle := range needles {
+		// An empty text is everywhere and says nothing.
+		if needle == "" {
+			continue
+		}
 		line, counted := 1, 0
 		for offset := 0; ; {
 			i := strings.Index(text[offset:], needle)

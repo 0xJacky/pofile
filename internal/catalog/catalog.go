@@ -77,13 +77,20 @@ func Load(path string) (*File, error) {
 	return f, nil
 }
 
-// Save writes the catalog back to its path.
+// Save writes the catalog back to its path. The file is replaced in one
+// step, so a failure leaves the old one whole.
 func (f *File) Save() error {
+	// A path that is a symbolic link stays one: the file it points to is
+	// the one to replace.
+	path := f.Path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
 	mode := os.FileMode(0o644)
-	if info, err := os.Stat(f.Path); err == nil {
+	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(f.Path), filepath.Base(f.Path)+".*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -99,7 +106,7 @@ func (f *File) Save() error {
 	if err = os.Chmod(tmp.Name(), mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), f.Path)
+	return os.Rename(tmp.Name(), path)
 }
 
 // Bytes returns the catalog in PO format.
