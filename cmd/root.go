@@ -1,43 +1,65 @@
 package cmd
 
 import (
+	"errors"
+	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
 )
 
-// rootCmd represents the base command when called without any subcommands
-var rootCmd = &cobra.Command{
-	Use:   "pofile",
-	Short: "A brief description of your application",
-	Long: `A longer description that spans multiple lines and likely contains
-examples and usage of using your application. For example:
+// errReported ends a command with a failing exit status after it has
+// already printed what went wrong.
+var errReported = errors.New("reported")
 
-Cobra is a CLI library for Go that empowers applications.
-This application is a tool to generate the needed files
-to quickly create a Cobra application.`,
-	// Uncomment the following line if your bare application
-	// has an action associated with it:
-	// Run: func(cmd *cobra.Command, args []string) { },
-}
+const rootHelp = `pofile reads and edits gettext PO catalogs. It is made for translating with
+little output: list what needs work, read each message next to the code that
+uses it, write the translations back, and leave every other line untouched.
 
-// Execute adds all child commands to the root command and sets flags appropriately.
-// This is called by main.main(). It only needs to happen once to the rootCmd.
-func Execute() {
-	err := rootCmd.Execute()
-	if err != nil {
-		os.Exit(1)
+A typical session, where <path> is one .po file or a directory of them:
+
+  pofile stats <path>                  how much is left, per language
+  pofile list <path>                   messages that need a translation
+  pofile show <path> <id>...           a message, its translations in other
+                                       languages and the code that uses it
+  pofile apply <path> <<'EOF'          write translations, one JSON per line
+  {"id":"1a2b3c4d","msgstr":{"de":"Speichern","fr":"Enregistrer"}}
+  EOF
+  pofile check <path>                  verify placeholders and plural forms
+
+A message has the same <id> in every catalog, and any unique prefix of it is
+accepted. Narrow a directory down with --lang or --exclude, for example
+"--exclude en" when en.po only mirrors the source text.`
+
+func newRootCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:           "pofile",
+		Short:         "Read and edit gettext PO catalogs",
+		Long:          rootHelp,
+		SilenceUsage:  true,
+		SilenceErrors: true,
 	}
+	root.CompletionOptions.DisableDefaultCmd = true
+	root.AddCommand(
+		newStatsCmd(),
+		newListCmd(),
+		newShowCmd(),
+		newSetCmd(),
+		newApplyCmd(),
+		newCheckCmd(),
+		newBuildCmd(),
+	)
+	return root
 }
 
-func init() {
-	// Here you will define your flags and configuration settings.
-	// Cobra supports persistent flags, which, if defined here,
-	// will be global for your application.
-
-	// rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.pofile.yaml)")
-
-	// Cobra also supports local flags, which will only run
-	// when this action is called directly.
-	rootCmd.Flags().BoolP("toggle", "t", false, "Help message for toggle")
+// Execute runs the command line and exits with status 1 when it fails.
+func Execute() {
+	err := newRootCmd().Execute()
+	if err == nil {
+		return
+	}
+	if !errors.Is(err, errReported) {
+		fmt.Fprintln(os.Stderr, "error:", err)
+	}
+	os.Exit(1)
 }

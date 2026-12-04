@@ -20,7 +20,8 @@ A Gettext `.po` file parser written in Go.
   - Translations (msgstr)
 - Automatic handling of fuzzy translations
 - Convert po files to map/dictionary format (suitable for JSON conversion)
-- Command-line interface for batch processing of po files
+- Command-line interface for translating po files, built for AI agents: short
+  output, the code that uses each message, checked writes and minimal diffs
 
 ## Installation
 
@@ -111,6 +112,96 @@ func main() {
 
 ### CLI Usage
 
+The CLI is made for translating with little output, which is what an AI agent
+needs: it lists what is left, shows each message next to the code that uses
+it, writes translations back after checking them, and leaves every other line
+of the catalog untouched. `<path>` is one `.po` file or a directory of them.
+
+```bash
+pofile stats <path>            # how much is left, per language
+pofile list <path>             # the messages that need a translation
+pofile show <path> <id>...     # a message, its translations and its code
+pofile apply <path> < edits    # write translations from JSON
+pofile check <path>            # verify placeholders and plural forms
+```
+
+`pofile <command> --help` describes every flag. All commands print JSON with
+`--json`, and `--lang` / `--exclude` narrow a directory down to some languages.
+
+#### Finding what to translate
+
+```console
+$ pofile list src/language --exclude en
+@ de_DE,fr_FR,ru_RU
+953714cc  "Uninstall %{name}? Its data and settings are removed."
+7dc62207  "Logs: %{name}"
+@ ru_RU
+f095ff87  "%{count} location set separately" | plural "%{count} locations set separately"
+# 3 of 4216 messages match --status todo
+```
+
+A message is listed once, however many languages lack it, and has the same id
+in every catalog. Any unique prefix of an id is accepted. A line that starts
+with `@` names the languages the messages below it are missing in.
+
+#### Reading a message in context
+
+```console
+$ pofile show src/language d09af2b6 --lang zh_CN,de_DE --context 1
+d09af2b6
+  msgctxt: "Access list rule"
+  msgid: "Note"
+  untranslated: de_DE
+  zh_CN: "备注"
+  src/views/access_list/AccessListEditor.vue
+     315                <span>{{ $gettext('Address or list') }}</span>
+  >  316                <span>{{ $pgettext('Access list rule', 'Note') }}</span>
+     317                <span />
+```
+
+The code is located through the `#:` references of the message. Catalogs that
+are extracted without references work too: the source files of the git
+repository are searched for the text. A message that is found nowhere is
+probably no longer in use.
+
+To translate a term the way it was translated before, search the catalogs:
+
+```bash
+pofile list src/language --status all --grep 'access list' --translations --lang de_DE
+```
+
+#### Writing translations
+
+```bash
+pofile apply src/language <<'JSON'
+{"id": "953714cc", "msgstr": {"de_DE": "%{name} deinstallieren?", "fr_FR": "Désinstaller %{name} ?"}}
+{"id": "7dc62207", "lang": "de_DE", "msgstr": "Protokolle: %{name}"}
+{"id": "f095ff87", "lang": "ru_RU", "msgstr": ["%{count} локация", "%{count} локации", "%{count} локаций"]}
+{"msgid": "Open", "msgctxt": "menu", "lang": "de_DE", "msgstr": "Öffnen"}
+JSON
+```
+
+`msgstr` is a string, a list of plural forms, or an object of those by
+language. Each translation is checked before it is written: it has to keep the
+placeholders (`%{name}`, `{name}`, `%s`) and the leading and trailing line
+breaks of the source text, and to give one form per plural of the language.
+Translations that pass are written and the rest is reported, so only those
+have to be sent again:
+
+```console
+applied 3, unchanged 0, failed 1 (src/language/de_DE.po, src/language/ru_RU.po)
+failed  item 1 fr_FR 953714cc: %{nom} not in the source text (it has: %{name}); %{name} missing from the translation
+```
+
+`pofile set <path> <id> <msgstr>` writes a single translation. Both commands
+rewrite only the `msgstr` lines of the messages they change, wrapped the way
+GNU gettext wraps them, and clear the fuzzy flag unless told otherwise.
+
+`pofile check <path>` runs the same checks over every translation of a
+catalog and exits with status 1 when one fails, which makes it fit for CI.
+
+#### Building translations.json
+
 Convert a single po file to JSON:
 
 ```bash
@@ -120,7 +211,7 @@ pofile build --file path/to/file.po
 Convert all po files in a directory:
 
 ```bash
-pofile build --file path/to/directory
+pofile build --dir path/to/directory
 ```
 
 ## API Reference
