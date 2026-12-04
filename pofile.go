@@ -11,16 +11,6 @@ import (
 	"github.com/pkg/errors"
 )
 
-// Deprecated: these were the states of a former parser and are not used
-// anymore. They are kept so that code referring to them still compiles.
-const (
-	MSGID = iota
-	MSGIDPLURAL
-	MSGSTR
-	MSGCTXT
-	COMPLATE
-)
-
 func Parse(path string) (p *Pofile, err error) {
 	var bytes []byte
 	bytes, err = os.ReadFile(path)
