@@ -93,11 +93,7 @@ func newApplyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := c.apply(edits, force, dryRun)
-			if err != nil {
-				return err
-			}
-			return report(cmd, result, asJSON)
+			return report(cmd, c.apply(edits, force, dryRun), asJSON)
 		},
 	}
 	selected.addFlags(cmd)
@@ -134,11 +130,7 @@ choice for several messages or for texts that are awkward to quote in a shell.`,
 				return err
 			}
 			edits := []edit{{label: "set", id: args[1], lang: lang, msgstr: args[2:], fuzzy: fuzzy}}
-			result, err := c.apply(edits, force, false)
-			if err != nil {
-				return err
-			}
-			return report(cmd, result, asJSON)
+			return report(cmd, c.apply(edits, force, false), asJSON)
 		},
 	}
 	cmd.Flags().StringVarP(&lang, "lang", "l", "", "the language to write, when <path> is a directory")
@@ -241,21 +233,35 @@ func decodeMsgStr(raw json.RawMessage, lang string) (map[string][]string, error)
 	return result, nil
 }
 
+// decodeForms reads a string or a list of strings. null and an empty list
+// are refused: they decode without an error, and would remove a translation
+// that the input only meant to leave alone.
 func decodeForms(raw json.RawMessage) ([]string, error) {
-	var one string
-	if err := json.Unmarshal(raw, &one); err == nil {
-		return []string{one}, nil
+	var one *string
+	if err := json.Unmarshal(raw, &one); err == nil && one != nil {
+		return []string{*one}, nil
 	}
-	var forms []string
-	err := json.Unmarshal(raw, &forms)
-	return forms, err
+	var forms []*string
+	if err := json.Unmarshal(raw, &forms); err != nil {
+		return nil, err
+	}
+	if len(forms) == 0 || slices.Contains(forms, nil) {
+		return nil, errors.New("null or empty")
+	}
+	result := make([]string, len(forms))
+	for i, form := range forms {
+		result[i] = *form
+	}
+	return result, nil
 }
 
 // apply writes the edits that pass the checks and saves the files they
 // changed.
-func (c *catalogs) apply(edits []edit, force, dryRun bool) (applyResult, error) {
+func (c *catalogs) apply(edits []edit, force, dryRun bool) applyResult {
 	result := applyResult{Failed: []applyReport{}, Warnings: []applyReport{}, Files: []string{}, DryRun: dryRun}
-	var written []*catalog.File
+	// The files to save, each with the edits that went into it.
+	var files []*catalog.File
+	applied := map[*catalog.File][]applyReport{}
 
 	for _, ed := range edits {
 		entry := applyReport{Item: ed.label, Lang: ed.lang}
@@ -313,22 +319,28 @@ func (c *catalogs) apply(edits []edit, force, dryRun bool) (applyResult, error) 
 		case !changed:
 			result.Unchanged++
 		default:
-			result.Applied++
-			if !slices.Contains(written, f) {
-				written = append(written, f)
+			if applied[f] == nil {
+				files = append(files, f)
 			}
+			applied[f] = append(applied[f], entry)
 		}
 	}
 
-	for _, f := range written {
+	// An edit is only applied once its catalog is saved.
+	for _, f := range files {
 		if !dryRun {
 			if err := f.Save(); err != nil {
-				return result, err
+				for _, entry := range applied[f] {
+					entry.Message = "not saved: " + err.Error()
+					result.Failed = append(result.Failed, entry)
+				}
+				continue
 			}
 		}
+		result.Applied += len(applied[f])
 		result.Files = append(result.Files, f.Path)
 	}
-	return result, nil
+	return result
 }
 
 // report prints the outcome of apply and fails the command when a

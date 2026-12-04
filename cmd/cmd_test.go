@@ -3,9 +3,11 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -323,12 +325,12 @@ func TestCheckReportsBrokenTranslations(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "# 0 errors, 0 warnings in 2 catalogs\n", out)
 
-	_, err = run(t, `{"id": "`+idSave+`", "msgstr": {"de": "Speichern %s", "zh_CN": " 保存"}}`, "apply", "locale", "--force")
+	_, err = run(t, `{"id": "`+idSave+`", "msgstr": {"de": "Speichern {0}", "zh_CN": " 保存"}}`, "apply", "locale", "--force")
 	require.NoError(t, err)
 
 	out, err = run(t, "", "check", "locale")
 	assert.ErrorIs(t, err, errReported)
-	assert.Equal(t, `error de `+idSave+` placeholder: %s not in the source text (it has: none)  "Save"
+	assert.Equal(t, `error de `+idSave+` placeholder: {0} not in the source text (it has: none)  "Save"
 # 1 errors, 1 warnings in 2 catalogs (--warnings lists the warnings)
 `, out)
 
@@ -575,13 +577,95 @@ func TestApplyFailsWhenACatalogCannotBeSaved(t *testing.T) {
 		t.Skip("root may write to a read-only directory")
 	}
 	workspace(t)
+	// What goes into the catalog that cannot be written is reported as
+	// failed, and the other catalog is saved all the same.
+	require.NoError(t, os.MkdirAll("writable", 0o755))
+	require.NoError(t, os.Rename("locale/zh_CN.po", "writable/zh_CN.po"))
+	require.NoError(t, os.Symlink("../writable/zh_CN.po", "locale/zh_CN.po"))
 	require.NoError(t, os.Chmod("locale", 0o555))
 	t.Cleanup(func() { _ = os.Chmod("locale", 0o755) })
 
-	_, err := run(t, `{"id": "`+idOpen+`", "lang": "de", "msgstr": "Öffnen"}`, "apply", "locale")
+	out, err := run(t, `{"id": "`+idOpen+`", "msgstr": {"de": "Öffnen", "zh_CN": "开启"}}`, "apply", "locale")
 
-	assert.ErrorIs(t, err, os.ErrPermission)
+	assert.ErrorIs(t, err, errReported)
+	lines := strings.Split(out, "\n")
+	assert.Equal(t, "applied 1, unchanged 0, failed 1 (locale/zh_CN.po)", lines[0])
+	assert.True(t, strings.HasPrefix(lines[1], "failed  item 1 de "+idOpen+": not saved: "), lines[1])
+	assert.Contains(t, lines[1], "permission denied")
 	assert.Equal(t, dePO, read(t, "locale/de.po"))
+	assert.Contains(t, read(t, "writable/zh_CN.po"), "msgstr \"开启\"")
+}
+
+func TestApplyKeepsASymbolicLinkToACatalog(t *testing.T) {
+	workspace(t)
+	require.NoError(t, os.MkdirAll("shared", 0o755))
+	require.NoError(t, os.Rename("locale/de.po", "shared/de.po"))
+	require.NoError(t, os.Symlink("../shared/de.po", "locale/de.po"))
+
+	_, err := run(t, "", "set", "locale/de.po", idOpen, "Öffnen")
+	require.NoError(t, err)
+
+	info, err := os.Lstat("locale/de.po")
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "the link was replaced by a file")
+	assert.Contains(t, read(t, "shared/de.po"), "msgstr \"Öffnen\"")
+}
+
+func TestApplyDoesNotTakeNullForAnEmptyTranslation(t *testing.T) {
+	workspace(t)
+	inputs := map[string]string{
+		`{"id": "a", "lang": "zh_CN", "msgstr": null}`:  `item 1: "msgstr" must be a string, a list of strings or an object of those by language`,
+		`{"id": "a", "lang": "zh_CN", "msgstr": []}`:    `item 1: "msgstr" must be a string, a list of strings or an object of those by language`,
+		`{"id": "a", "msgstr": {"zh_CN": null}}`:        `item 1: "msgstr" for zh_CN must be a string or a list of strings`,
+		`{"id": "a", "msgstr": {"zh_CN": ["x", null]}}`: `item 1: "msgstr" for zh_CN must be a string or a list of strings`,
+	}
+	for input, want := range inputs {
+		_, err := run(t, strings.Replace(input, `"a"`, `"`+idSave+`"`, 1), "apply", "locale")
+		assert.EqualError(t, err, want, input)
+	}
+	assert.Equal(t, zhPO, read(t, "locale/zh_CN.po"))
+}
+
+func TestShowSurvivesOddInput(t *testing.T) {
+	workspace(t)
+	// A context without a msgid is a message of its own, and its text is
+	// everywhere in the code.
+	require.NoError(t, os.WriteFile("locale/de.po", []byte("msgctxt \"empty\"\nmsgid \"\"\nmsgstr \"\"\n"), 0o644))
+
+	out, err := run(t, "", "show", "locale/de.po", catalog.MessageID("empty", "")[:8], "--src", ".")
+	require.NoError(t, err)
+	assert.Contains(t, out, "code: not found")
+
+	out, err = run(t, "", "show", "locale/zh_CN.po", idOpen, "--src", ".", "--max-uses", "-1", "--context", "-5")
+	require.NoError(t, err)
+	assert.Contains(t, out, "code: 1 uses, showing 0")
+}
+
+func TestShowLooksNextToACatalogOutsideOfTheWorkingDirectory(t *testing.T) {
+	workspace(t)
+	project, err := os.Getwd()
+	require.NoError(t, err)
+	// The command runs somewhere else, in a directory with code of its own.
+	elsewhere := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(elsewhere, "other.ts"), []byte("$pgettext('menu', 'Open')\n"), 0o644))
+	t.Chdir(elsewhere)
+
+	out, err := run(t, "", "show", filepath.Join(project, "locale", "zh_CN.po"), idOpen)
+
+	require.NoError(t, err)
+	assert.NotContains(t, out, "other.ts")
+}
+
+func TestBuildLeavesTemplatesOut(t *testing.T) {
+	workspace(t)
+	require.NoError(t, os.WriteFile("locale/messages.pot", []byte("msgid \"\"\nmsgstr \"\"\n\nmsgid \"Save\"\nmsgstr \"\"\n"), 0o644))
+
+	_, err := run(t, "", "build", "--dir", "locale")
+	require.NoError(t, err)
+
+	var built map[string]any
+	require.NoError(t, json.Unmarshal([]byte(read(t, "translations.json")), &built))
+	assert.ElementsMatch(t, []string{"de", "zh_CN"}, slices.Collect(maps.Keys(built)))
 }
 
 // A reference of a catalog must not make show print a file that is not
