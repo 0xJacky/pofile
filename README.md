@@ -33,10 +33,26 @@ go get github.com/0xJacky/pofile
 
 ### CLI Tool
 
-Download the binary from [Releases](https://github.com/0xJacky/pofile/releases) or install from source:
+With Homebrew:
+
+```bash
+brew install 0xjacky/tools/pofile
+```
+
+Or download the binary from [Releases](https://github.com/0xJacky/pofile/releases), or install from source:
 
 ```bash
 go install github.com/0xJacky/pofile/cmd/pofile@latest
+```
+
+### Agent Skill
+
+[`skills/pofile`](skills/pofile/SKILL.md) teaches an AI coding agent the
+translation workflow of the CLI. Homebrew installs it next to the binary; link
+it into the skills directory of your agent, for example:
+
+```bash
+ln -s "$(brew --prefix)/share/pofile/skills/pofile" ~/.claude/skills/pofile
 ```
 
 ## Usage

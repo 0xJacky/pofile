@@ -105,7 +105,7 @@ jobs:
       - name: Build
         run: |
           mkdir -p dist
-          go build -o dist/pofile -v cmd/pofile/main.go
+          go build -o dist/pofile -v -ldflags "-X github.com/0xJacky/pofile/cmd.version=${{ github.event.release.tag_name }}" ./cmd/pofile
 
       - name: Archive backend artifacts
         uses: actions/upload-artifact@v4
@@ -117,6 +117,7 @@ jobs:
         if: github.event_name == 'release'
         run: |
           cp README*.md ./dist
+          cp -r skills ./dist
           find dist -printf '%P\n' | tar -C dist --no-recursion -zcvf ${{ env.DIST }}.tar.gz -T -
 
       - name: Publish
