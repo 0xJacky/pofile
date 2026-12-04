@@ -42,6 +42,11 @@ which --warnings lists. The exit status is 1 when a translation has an error.`,
 				return err
 			}
 
+			nplurals := map[*catalog.File]int{}
+			for _, f := range c.files {
+				nplurals[f] = f.NPlurals()
+			}
+
 			result := checkResult{Problems: []checkProblem{}}
 			for _, m := range c.messages {
 				for _, f := range c.files {
@@ -49,7 +54,7 @@ which --warnings lists. The exit status is 1 when a translation has an error.`,
 					if e == nil || e.Status() != catalog.Translated {
 						continue
 					}
-					for _, problem := range catalog.Check(e, e.MsgStr, f.NPlurals()) {
+					for _, problem := range catalog.Check(e, e.MsgStr, nplurals[f]) {
 						if problem.Warning {
 							result.Warnings++
 							if !warnings {

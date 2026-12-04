@@ -2,12 +2,15 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/0xJacky/pofile/internal/catalog"
+	"github.com/0xJacky/pofile/internal/source"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -341,4 +344,257 @@ func TestCommandsExplainWrongUsage(t *testing.T) {
 
 	_, err := run(t, "", "show", "locale")
 	assert.EqualError(t, err, "requires at least 2 arg(s), only received 1\nusage: pofile show <path> <id>... [flags]")
+}
+
+// decode runs a command with --json and parses what it prints.
+func decode[T any](t *testing.T, stdin string, args ...string) T {
+	t.Helper()
+	out, err := run(t, stdin, append(args, "--json")...)
+	require.NoError(t, err)
+	var value T
+	require.NoError(t, json.Unmarshal([]byte(out), &value), out)
+	return value
+}
+
+func TestJSONOutput(t *testing.T) {
+	workspace(t)
+
+	stats := decode[[]fileStats](t, "", "stats", "locale", "--lang", "de")
+	assert.Equal(t, []fileStats{{Lang: "de", File: "locale/de.po", Total: 4, Translated: 1, Untranslated: 3}}, stats)
+
+	list := decode[listing](t, "", "list", "locale", "--limit", "1", "--translations")
+	assert.Equal(t, listing{
+		Matched: 3, Total: 4,
+		Messages: []listedMessage{{
+			ID: idHello, MsgID: "Hello %{name}",
+			Langs: []string{"de", "zh_CN"}, Fuzzy: []string{"zh_CN"},
+			Translations: map[string][]string{"zh_CN": {"你好"}},
+		}},
+	}, list)
+
+	shown := decode[[]shownMessage](t, "", "show", "locale", idOpen, idFiles, "--src", ".", "--context", "0")
+	require.Len(t, shown, 2)
+	assert.Equal(t, shownMessage{
+		ID: idOpen, Msgctxt: "menu", MsgID: "Open",
+		Untranslated: []string{"de"},
+		Translations: map[string][]string{"zh_CN": {"打开"}},
+		Uses:         1,
+		Code: []source.Snippet{{
+			File: "src/App.vue", Start: 3, Hits: []int{3},
+			Lines: []string{"  <a>{{ $pgettext('menu', 'Open') }}</a>"},
+		}},
+	}, shown[0])
+	assert.Equal(t, map[string]int{"de": 2, "zh_CN": 1}, shown[1].PluralForms)
+	assert.Zero(t, shown[1].Uses)
+
+	applied := decode[applyResult](t, `{"id": "`+idOpen+`", "lang": "de", "msgstr": "Öffnen "}`, "apply", "locale")
+	assert.Equal(t, applyResult{
+		Applied:  1,
+		Failed:   []applyReport{},
+		Warnings: []applyReport{{Item: "item 1", Lang: "de", ID: idOpen, Message: "leading or trailing space differs from the source text"}},
+		Files:    []string{"locale/de.po"},
+	}, applied)
+
+	checked := decode[checkResult](t, "", "check", "locale", "--warnings")
+	assert.Equal(t, checkResult{
+		Warnings: 1,
+		Problems: []checkProblem{{
+			Lang: "de", ID: idOpen, Kind: "whitespace", Warning: true,
+			Message: "leading or trailing space differs from the source text", MsgID: "Open",
+		}},
+	}, checked)
+}
+
+func TestApplyReportsFailuresAsJSON(t *testing.T) {
+	workspace(t)
+
+	out, err := run(t, `{"msgid": "Nowhere", "lang": "de", "msgstr": "x"}`, "apply", "locale", "--json")
+
+	assert.ErrorIs(t, err, errReported)
+	var result applyResult
+	require.NoError(t, json.Unmarshal([]byte(out), &result))
+	assert.Equal(t, []applyReport{{Item: "item 1", Lang: "de", Message: `no message with msgid "Nowhere"`}}, result.Failed)
+	assert.Empty(t, result.Files)
+}
+
+func TestApplySkipsCatalogsWithoutTheMessage(t *testing.T) {
+	workspace(t)
+	require.NoError(t, os.WriteFile("locale/fr.po", []byte("msgid \"\"\nmsgstr \"Language: fr\\n\"\n\nmsgid \"Save\"\nmsgstr \"\"\n"), 0o644))
+
+	out, err := run(t, `{"id": "`+idOpen+`", "msgstr": {"fr": "Ouvrir", "de": "Öffnen"}}`, "apply", "locale")
+
+	assert.ErrorIs(t, err, errReported)
+	assert.Equal(t, `applied 1, unchanged 0, failed 1 (locale/de.po)
+failed  item 1 fr `+idOpen+`: the message is not in locale/fr.po
+`, out)
+}
+
+func TestSetWritesPluralFormsAndTheFuzzyFlag(t *testing.T) {
+	workspace(t)
+
+	_, err := run(t, "", "set", "locale/de.po", idFiles, "eine Datei", "%{count} Dateien", "--fuzzy")
+	require.NoError(t, err)
+	assert.Contains(t, read(t, "locale/de.po"),
+		"#, fuzzy\nmsgid \"%{count} file\"\nmsgid_plural \"%{count} files\"\nmsgstr[0] \"eine Datei\"\nmsgstr[1] \"%{count} Dateien\"\n")
+
+	out, err := run(t, "", "set", "locale/de.po", idHello, "Hallo")
+	assert.ErrorIs(t, err, errReported)
+	assert.Equal(t, "applied 0, unchanged 0, failed 1\nfailed  set de "+idHello+": %{name} missing from the translation\n", out)
+
+	_, err = run(t, "", "set", "locale/de.po", idHello, "Hallo", "--force")
+	require.NoError(t, err)
+	assert.Contains(t, read(t, "locale/de.po"), "msgid \"Hello %{name}\"\nmsgstr \"Hallo\"\n")
+}
+
+func TestListCutsLongTexts(t *testing.T) {
+	workspace(t)
+	long := strings.Repeat("word ", 30)
+	require.NoError(t, os.WriteFile("locale/de.po", []byte("msgid \""+long+"\"\nmsgstr \"\"\n"), 0o644))
+
+	out, err := run(t, "", "list", "locale/de.po")
+	require.NoError(t, err)
+	assert.Contains(t, out, `"`+long[:100]+`…"`)
+
+	out, err = run(t, "", "list", "locale/de.po", "--full")
+	require.NoError(t, err)
+	assert.Contains(t, out, `"`+long+`"`)
+}
+
+func TestListPointsOutTheSourceLanguage(t *testing.T) {
+	workspace(t)
+	require.NoError(t, os.WriteFile("locale/en.po", []byte(strings.ReplaceAll(strings.ReplaceAll(dePO, "Language: de", "Language: en"), `"Speichern"`, `""`)), 0o644))
+	hint := "# en has next to no translations. If it only mirrors the source text, add --exclude en\n"
+
+	out, err := run(t, "", "list", "locale")
+	require.NoError(t, err)
+	assert.Contains(t, out, "@ en\n"+idSave+`  "Save"`)
+	assert.True(t, strings.HasSuffix(out, hint), out)
+
+	// The hint is for a first look. It goes once a choice has been made.
+	for _, flags := range [][]string{{"--exclude", "en"}, {"--lang", "en"}, {"--status", "all"}} {
+		out, err = run(t, "", append([]string{"list", "locale"}, flags...)...)
+		require.NoError(t, err)
+		assert.NotContains(t, out, hint)
+	}
+}
+
+func TestShowOptions(t *testing.T) {
+	workspace(t)
+	require.NoError(t, os.WriteFile("src/more.ts", []byte("a($gettext('Save'))\n\n\n\nb($gettext('Save'))\n\n\n\nc($gettext('Save'))\n"), 0o644))
+
+	out, err := run(t, "", "show", "locale", idSave, "--src", ".", "--context", "0", "--max-uses", "2", "--lang", "de")
+	require.NoError(t, err)
+	assert.Equal(t, idSave+`
+  msgid: "Save"
+  de: "Speichern"
+  code: 3 uses, showing 2 (--max-uses for more)
+  src/more.ts
+  >    1  a($gettext('Save'))
+  src/more.ts
+  >    5  b($gettext('Save'))
+`, out)
+
+	out, err = run(t, "", "show", "locale", idSave, "--no-code", "--lang", "zh_CN")
+	require.NoError(t, err)
+	assert.Equal(t, idSave+"\n  msgid: \"Save\"\n  zh_CN: \"保存\"\n", out)
+}
+
+// Without --src the code is the git repository of the catalog, minus what
+// it ignores.
+func TestShowSearchesTheGitRepository(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	workspace(t)
+	require.NoError(t, exec.Command("git", "init", "--quiet").Run())
+	require.NoError(t, os.WriteFile(".gitignore", []byte("dist/\n"), 0o644))
+	require.NoError(t, os.MkdirAll("dist", 0o755))
+	require.NoError(t, os.WriteFile("dist/bundle.js", []byte("x($pgettext('menu', 'Open'))\n"), 0o644))
+	t.Chdir("locale")
+
+	out, err := run(t, "", "show", "de.po", idOpen, "--context", "0")
+
+	require.NoError(t, err)
+	assert.Equal(t, idOpen+`
+  msgctxt: "menu"
+  msgid: "Open"
+  untranslated: de
+  `+mustAbs(t, "../src/App.vue")+`
+  >    3    <a>{{ $pgettext('menu', 'Open') }}</a>
+`, out)
+}
+
+func mustAbs(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	require.NoError(t, err)
+	resolved, err := filepath.EvalSymlinks(abs)
+	require.NoError(t, err)
+	return resolved
+}
+
+func TestBuildWritesTranslationsJSON(t *testing.T) {
+	workspace(t)
+
+	_, err := run(t, "", "build", "--file", "locale/zh_CN.po")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"zh_CN": {"Save": "保存", "Open": {"menu": "打开"}, "%{count} file": "%{count} 个文件"}}`, read(t, "translations.json"))
+
+	_, err = run(t, "", "build", "--dir", "locale")
+	require.NoError(t, err)
+	var built map[string]map[string]any
+	require.NoError(t, json.Unmarshal([]byte(read(t, "translations.json")), &built))
+	assert.Equal(t, "Speichern", built["de"]["Save"])
+	assert.Equal(t, "保存", built["zh_CN"]["Save"])
+}
+
+func TestCatalogsOfOneLanguageAreRejected(t *testing.T) {
+	workspace(t)
+	require.NoError(t, os.MkdirAll("locale/admin", 0o755))
+	require.NoError(t, os.WriteFile("locale/admin/de.po", []byte(dePO), 0o644))
+
+	_, err := run(t, "", "stats", "locale")
+	assert.EqualError(t, err, "locale/admin/de.po and locale/de.po are both catalogs for de; pass one of them instead of locale")
+
+	_, err = run(t, "", "stats", "locale/admin")
+	assert.NoError(t, err)
+}
+
+func TestSetRejectsPluralFormsForASingleMessage(t *testing.T) {
+	workspace(t)
+
+	out, err := run(t, "", "set", "locale/de.po", idOpen, "Öffnen", "Öffnen alle", "--force")
+
+	assert.ErrorIs(t, err, errReported)
+	assert.Equal(t, "applied 0, unchanged 0, failed 1\nfailed  set de "+idOpen+": the message has no plural forms, but 2 msgstr were given\n", out)
+	assert.Equal(t, dePO, read(t, "locale/de.po"))
+}
+
+func TestApplyFailsWhenACatalogCannotBeSaved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may write to a read-only directory")
+	}
+	workspace(t)
+	require.NoError(t, os.Chmod("locale", 0o555))
+	t.Cleanup(func() { _ = os.Chmod("locale", 0o755) })
+
+	_, err := run(t, `{"id": "`+idOpen+`", "lang": "de", "msgstr": "Öffnen"}`, "apply", "locale")
+
+	assert.ErrorIs(t, err, os.ErrPermission)
+	assert.Equal(t, dePO, read(t, "locale/de.po"))
+}
+
+// A reference of a catalog must not make show print a file that is not
+// part of the project.
+func TestShowDoesNotFollowReferencesOutOfTheProject(t *testing.T) {
+	workspace(t)
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("password\n"), 0o644))
+	require.NoError(t, os.WriteFile("locale/de.po", []byte("#: "+secret+":1 ../../../../../../etc/hosts:1\nmsgid \"New\"\nmsgstr \"\"\n"), 0o644))
+
+	out, err := run(t, "", "show", "locale/de.po", catalog.MessageID("", "New")[:8], "--src", ".")
+
+	require.NoError(t, err)
+	assert.Contains(t, out, "code: not found")
+	assert.NotContains(t, out, "password")
 }

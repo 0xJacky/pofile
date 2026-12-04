@@ -7,8 +7,7 @@ import (
 )
 
 // Parse reads a catalog in PO format.
-func Parse(data []byte) (*File, error) {
-	text := string(data)
+func Parse(text string) (*File, error) {
 	p := &parser{file: &File{}}
 	if strings.Contains(text, "\r\n") {
 		p.file.lineEnd = "\r"
@@ -30,14 +29,29 @@ type parser struct {
 	file *File
 	// entry collects the lines of the message being read, and target is the
 	// string that a continuation line extends.
-	entry         *Entry
-	target        *string
-	seenHeader    bool
-	hasID, hasStr bool
+	entry      *Entry
+	target     *string
+	seenHeader bool
+	// hasID tells a message from comments that are still waiting for one.
+	// An empty msgid is one too, so the entry cannot tell by itself.
+	hasID bool
 }
 
+// hasStr reports whether the message being read has reached its msgstr.
+func (p *parser) hasStr() bool { return p.entry != nil && len(p.entry.MsgStr) > 0 }
+
+// view is the text of a line as the PO grammar sees it.
+func view(line string) string {
+	return strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+}
+
+// marker tells the kinds of comment apart: "#." is extracted from the code,
+// "#:" holds references, "#," flags, "#|" the previous msgid and "# " is a
+// note by a translator.
+func marker(text string) string { return text[:min(2, len(text))] }
+
 func (p *parser) add(line string) error {
-	text := strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+	text := view(line)
 	switch {
 	case text == "", strings.HasPrefix(text, "#~"), strings.HasPrefix(text, "domain "):
 		// Lines that belong to no message. Comments right above an obsolete
@@ -82,7 +96,7 @@ func (p *parser) keyword(line, text string) error {
 	// A message may follow another one without a blank line in between.
 	isStr := name == "msgstr" || strings.HasPrefix(name, "msgstr[")
 	startsMessage := name == "msgctxt" || name == "msgid"
-	if (startsMessage && p.hasID) || (!isStr && p.hasStr) {
+	if (startsMessage && p.hasID) || (!isStr && p.hasStr()) {
 		if err := p.flush(); err != nil {
 			return err
 		}
@@ -103,7 +117,6 @@ func (p *parser) keyword(line, text string) error {
 	case isStr && p.hasID:
 		e.MsgStr = append(e.MsgStr, "")
 		p.target = &e.MsgStr[len(e.MsgStr)-1]
-		p.hasStr = true
 	default:
 		return fmt.Errorf("unexpected %s", name)
 	}
@@ -117,20 +130,20 @@ func (p *parser) comment(line, text string) {
 		p.entry = &Entry{}
 	}
 	e := p.entry
-	body := strings.TrimSpace(text[min(2, len(text)):])
-	switch {
-	case strings.HasPrefix(text, "#."):
+	body := strings.TrimSpace(strings.TrimPrefix(text, marker(text)))
+	switch marker(text) {
+	case "#.":
 		e.Extracted = append(e.Extracted, body)
-	case strings.HasPrefix(text, "#:"):
+	case "#:":
 		// Some extractors end the line with a comma when another follows.
 		e.References = append(e.References, strings.TrimRight(body, ","))
-	case strings.HasPrefix(text, "#,"):
+	case "#,":
 		for flag := range strings.SplitSeq(body, ",") {
 			if flag = strings.TrimSpace(flag); flag != "" {
 				e.Flags = append(e.Flags, flag)
 			}
 		}
-	case strings.HasPrefix(text, "# "):
+	case "# ":
 		e.Comments = append(e.Comments, body)
 	}
 	e.head = append(e.head, line)
@@ -139,7 +152,7 @@ func (p *parser) comment(line, text string) {
 // keep files a msgctxt, msgid or msgstr line under the part of the entry it
 // belongs to.
 func (p *parser) keep(line string) {
-	if p.hasStr {
+	if p.hasStr() {
 		p.entry.tail = append(p.entry.tail, line)
 	} else {
 		p.entry.key = append(p.entry.key, line)
@@ -159,7 +172,7 @@ func (p *parser) raw(line string) {
 func (p *parser) flush() error {
 	e := p.entry
 	hasID := p.hasID
-	p.entry, p.target, p.hasID, p.hasStr = nil, nil, false, false
+	p.entry, p.target, p.hasID = nil, nil, false
 	if e == nil {
 		return nil
 	}
@@ -184,7 +197,6 @@ func (p *parser) flush() error {
 		}
 		return nil
 	}
-	e.ID = MessageID(e.Msgctxt, e.MsgID)
 	f.Entries = append(f.Entries, e)
 	return nil
 }
@@ -195,8 +207,13 @@ func unquote(s string) (string, error) {
 		return "", fmt.Errorf("expected a quoted string, got %s", s)
 	}
 	s = s[1 : len(s)-1]
+	// Most strings hold nothing to decode.
+	if !strings.ContainsAny(s, `\"`) {
+		return s, nil
+	}
 
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '"' {

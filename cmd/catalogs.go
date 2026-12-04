@@ -69,6 +69,14 @@ func loadCatalogs(path string, s selection) (*catalogs, error) {
 		}
 	}
 
+	// A language names its catalog, in --lang as in the input of apply.
+	for i := 1; i < len(all); i++ {
+		if all[i].Lang() == all[i-1].Lang() {
+			return nil, fmt.Errorf("%s and %s are both catalogs for %s; pass one of them instead of %s",
+				all[i-1].Path, all[i].Path, all[i].Lang(), path)
+		}
+	}
+
 	c := &catalogs{}
 	for _, f := range all {
 		if len(s.langs) > 0 && !slices.Contains(s.langs, f.Lang()) {
@@ -123,10 +131,11 @@ func (c *catalogs) match() {
 	byID := map[string]*message{}
 	for _, f := range c.files {
 		for _, e := range f.Entries {
-			m := byID[e.ID]
+			id := e.ID()
+			m := byID[id]
 			if m == nil {
-				m = &message{id: e.ID, source: e, entries: map[*catalog.File]*catalog.Entry{}}
-				byID[e.ID] = m
+				m = &message{id: id, source: e, entries: map[*catalog.File]*catalog.Entry{}}
+				byID[id] = m
 				c.messages = append(c.messages, m)
 			}
 			if m.entries[f] == nil {

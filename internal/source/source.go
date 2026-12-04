@@ -4,6 +4,7 @@ package source
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,17 +22,28 @@ const maxFileSize = 1 << 20
 // maxLineLength is where a line of a snippet is cut.
 const maxLineLength = 300
 
-// Finder locates messages in the files under Root.
+// Finder locates messages in the files of the project at Root. Those are
+// the files git knows of and does not ignore, or every file below Root when
+// it is no git repository. Nothing outside of them is ever read, whatever a
+// catalog refers to.
 type Finder struct {
 	Root string
 
-	load  sync.Once
-	files []file
+	open sync.Once
+	root *os.Root
+	// paths lists the files of the project relative to Root, and files
+	// holds the ones read so far; nil stands for a file that is no text.
+	paths []string
+	files map[string]*file
+
+	readAll sync.Once
+	all     []*file
 }
 
 type file struct {
-	path string
-	text string
+	path  string
+	text  string
+	lines []string
 	// generated files, such as a list of every message, say nothing about
 	// how a message is used.
 	generated bool
@@ -47,15 +59,15 @@ type Usage struct {
 
 // Snippet is a run of lines from one file.
 type Snippet struct {
-	File      string
-	Generated bool
+	File      string `json:"file"`
+	Generated bool   `json:"generated,omitempty"`
 	// Loose snippets hold the text inside a longer one and may be unrelated.
-	Loose bool
+	Loose bool `json:"loose,omitempty"`
 	// Start is the number of the first line, and Hits are the numbers of
 	// the lines that use the message.
-	Start int
-	Lines []string
-	Hits  []int
+	Start int      `json:"start"`
+	Hits  []int    `json:"hits"`
+	Lines []string `json:"lines"`
 }
 
 type hit struct {
@@ -72,49 +84,105 @@ type Query struct {
 	// OtherContexts are the contexts of the other messages that have the
 	// same msgid. A use that names one of them belongs to that message.
 	OtherContexts []string
-	// References are the "#:" lines of the message, each holding one or more
-	// "path:line" locations.
-	References []string
+	// Locations are the "path:line" places that the catalog records for
+	// the message, with paths relative to Root.
+	Locations []string
 }
 
 // Find looks up the places that use a message and returns up to limit of
-// them, each with context lines of code above and below. The references of
-// the message are trusted when they resolve to a file; otherwise the code is
-// searched for the text.
+// them, each with context lines of code above and below.
 func (f *Finder) Find(q Query, context, limit int) Usage {
-	hits := f.fromReferences(q)
-	if len(hits) == 0 {
-		hits = f.search(q.MsgID)
-	}
-	hits = withContext(hits, q)
+	hits := withContext(f.hits(q), q)
 	usage := Usage{Total: len(hits)}
-	hits = hits[:min(limit, len(hits))]
 
-	for _, h := range hits {
-		lines := h.file.lines()
+	for _, h := range hits[:min(limit, len(hits))] {
 		start := max(h.line-context, 1)
-		end := min(h.line+context, len(lines))
+		end := min(h.line+context, len(h.file.lines))
 
 		// A hit close to the previous one extends its snippet.
-		if n := len(usage.Snippets); n > 0 {
-			last := &usage.Snippets[n-1]
-			lastEnd := last.Start + len(last.Lines) - 1
-			if last.File == h.file.path && start <= lastEnd+1 {
-				for i := lastEnd + 1; i <= end; i++ {
-					last.Lines = append(last.Lines, clip(lines[i-1]))
-				}
-				last.Hits = append(last.Hits, h.line)
-				continue
-			}
+		from := start
+		if n := len(usage.Snippets); n > 0 && usage.Snippets[n-1].File == h.file.path &&
+			start <= usage.Snippets[n-1].Start+len(usage.Snippets[n-1].Lines) {
+			from = usage.Snippets[n-1].Start + len(usage.Snippets[n-1].Lines)
+		} else {
+			usage.Snippets = append(usage.Snippets, Snippet{
+				File: h.file.path, Generated: h.file.generated, Loose: h.loose, Start: start,
+			})
 		}
-
-		snippet := Snippet{File: h.file.path, Generated: h.file.generated, Loose: h.loose, Start: start, Hits: []int{h.line}}
-		for i := start; i <= end; i++ {
-			snippet.Lines = append(snippet.Lines, clip(lines[i-1]))
+		snippet := &usage.Snippets[len(usage.Snippets)-1]
+		for i := from; i <= end; i++ {
+			snippet.Lines = append(snippet.Lines, clip(h.file.lines[i-1]))
 		}
-		usage.Snippets = append(usage.Snippets, snippet)
+		snippet.Hits = append(snippet.Hits, h.line)
 	}
 	return usage
+}
+
+// hits finds the lines that use a message. The files its locations name are
+// trusted over the rest of the code, but not their line numbers, which go
+// stale as soon as the code above them changes: the text is looked for
+// first, and a line number only counts when the text is nowhere in the file.
+func (f *Finder) hits(q Query) []hit {
+	f.open.Do(f.list)
+	needles := spellings(q.MsgID)
+
+	var named []*file
+	var recorded []hit
+	for _, location := range q.Locations {
+		path, line := location, 0
+		if i := strings.LastIndex(location, ":"); i >= 0 {
+			if n, err := strconv.Atoi(location[i+1:]); err == nil {
+				path, line = location[:i], n
+			}
+		}
+		source := f.file(filepath.Clean(filepath.FromSlash(path)))
+		if source == nil {
+			continue
+		}
+		if !slices.Contains(named, source) {
+			named = append(named, source)
+		}
+		if line >= 1 && line <= len(source.lines) {
+			recorded = append(recorded, hit{file: source, line: line})
+		}
+	}
+
+	if hits := uses(named, needles); len(hits) > 0 {
+		return hits
+	}
+	if len(recorded) > 0 {
+		return recorded
+	}
+	return uses(f.everyFile(), needles)
+}
+
+// uses returns the best matches there are in files: the text as a whole
+// string in hand-written code, else as a whole string in a generated file,
+// else inside a longer text.
+func uses(files []*file, needles []string) []hit {
+	var written, generated, loose []hit
+	for _, source := range files {
+		whole, inside := occurrences(source.text, needles)
+		if source.generated {
+			generated = appendHits(generated, source, whole, false)
+			continue
+		}
+		written = appendHits(written, source, whole, false)
+		loose = appendHits(loose, source, inside, true)
+	}
+	for _, hits := range [][]hit{written, generated} {
+		if len(hits) > 0 {
+			return hits
+		}
+	}
+	return loose
+}
+
+func appendHits(hits []hit, source *file, lines []int, loose bool) []hit {
+	for _, line := range lines {
+		hits = append(hits, hit{file: source, line: line, loose: loose})
+	}
+	return hits
 }
 
 // withContext tells apart the uses of messages that share a msgid. A use of
@@ -139,92 +207,21 @@ func withContext(hits []hit, q Query) []hit {
 	})
 }
 
-// names reports whether the code around the hit spells out msgctxt.
+// names reports whether the code around the hit spells out msgctxt as a
+// string of its own.
 func (h hit) names(msgctxt string) bool {
-	lines := h.file.lines()
-	around := strings.Join(lines[max(h.line-3, 0):min(h.line+2, len(lines))], "\n")
-	return slices.ContainsFunc(needles(msgctxt), func(needle string) bool {
-		return strings.Contains(around, needle)
+	whole, _ := occurrences(h.file.text, spellings(msgctxt))
+	return slices.ContainsFunc(whole, func(line int) bool {
+		return line >= h.line-2 && line <= h.line+1
 	})
 }
 
-func (f *file) lines() []string { return strings.Split(f.text, "\n") }
-
-// fromReferences resolves "path:line" references. A line number goes stale
-// when the code above it changes, so the text is looked for in the file
-// first and the number is only a fallback.
-func (f *Finder) fromReferences(q Query) []hit {
-	var hits []hit
-	for _, reference := range strings.Fields(strings.Join(q.References, " ")) {
-		path, line := reference, 0
-		if i := strings.LastIndex(reference, ":"); i >= 0 {
-			if n, err := strconv.Atoi(reference[i+1:]); err == nil {
-				path, line = reference[:i], n
-			}
-		}
-		source, ok := readFile(f.Root, path)
-		if !ok {
-			continue
-		}
-		found := occurrences(source, q.MsgID)
-		lines := found.literal
-		if len(lines) == 0 {
-			lines = found.loose
-		}
-		if len(lines) == 0 && line >= 1 && line <= len(source.lines()) {
-			lines = []int{line}
-		}
-		for _, n := range lines {
-			isKnown := slices.ContainsFunc(hits, func(h hit) bool { return h.file.path == source.path && h.line == n })
-			if !isKnown {
-				hits = append(hits, hit{file: source, line: n})
-			}
-		}
-	}
-	return hits
-}
-
-// search scans every file for the text. Uses as a whole string literal win
-// over other matches, and hand-written code wins over generated files.
-func (f *Finder) search(msgid string) []hit {
-	f.load.Do(func() { f.files = loadFiles(f.Root) })
-
-	var literal, loose, generated []hit
-	for i := range f.files {
-		source := &f.files[i]
-		found := occurrences(source, msgid)
-		for _, line := range found.literal {
-			if source.generated {
-				generated = append(generated, hit{file: source, line: line})
-			} else {
-				literal = append(literal, hit{file: source, line: line})
-			}
-		}
-		if !source.generated {
-			for _, line := range found.loose {
-				loose = append(loose, hit{file: source, line: line, loose: true})
-			}
-		}
-	}
-	switch {
-	case len(literal) > 0:
-		return literal
-	case len(generated) > 0:
-		return generated
-	}
-	return loose
-}
-
-type matches struct {
-	// literal lines hold the text as a whole string literal or as the whole
-	// content of a tag; loose lines hold it inside a longer text.
-	literal, loose []int
-}
-
-func occurrences(source *file, msgid string) matches {
-	var found matches
-	for _, needle := range needles(msgid) {
-		text := source.text
+// occurrences returns the numbers of the lines that hold one of the needles:
+// as a whole string literal or as the whole content of a tag, and inside a
+// longer text.
+func occurrences(text string, needles []string) (whole, inside []int) {
+	for _, needle := range needles {
+		line, counted := 1, 0
 		for offset := 0; ; {
 			i := strings.Index(text[offset:], needle)
 			if i < 0 {
@@ -232,7 +229,8 @@ func occurrences(source *file, msgid string) matches {
 			}
 			start, end := offset+i, offset+i+len(needle)
 			offset = end
-			line := strings.Count(text[:start], "\n") + 1
+			line += strings.Count(text[counted:start], "\n")
+			counted = start
 
 			before, _ := utf8.DecodeLastRuneInString(text[:start])
 			after, _ := utf8.DecodeRuneInString(text[end:])
@@ -241,31 +239,30 @@ func occurrences(source *file, msgid string) matches {
 				strings.HasPrefix(strings.TrimSpace(text[end:]), "<")
 			switch {
 			case isQuoted || isTagContent:
-				if !slices.Contains(found.literal, line) {
-					found.literal = append(found.literal, line)
-				}
+				whole = append(whole, line)
 			case !isWordRune(before) && !isWordRune(after):
-				if !slices.Contains(found.loose, line) {
-					found.loose = append(found.loose, line)
-				}
+				inside = append(inside, line)
 			}
 		}
 	}
-	slices.Sort(found.literal)
-	slices.Sort(found.loose)
-	return found
+	return sortedUnique(whole), sortedUnique(inside)
+}
+
+func sortedUnique(lines []int) []int {
+	slices.Sort(lines)
+	return slices.Compact(lines)
 }
 
 func isWordRune(r rune) bool {
 	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
-// needles lists the ways msgid can be spelled in code: as it is, and escaped
-// for a single-quoted or a double-quoted string.
-func needles(msgid string) []string {
-	list := []string{msgid}
+// spellings lists the ways a text can be written in code: as it is, and
+// escaped for a single-quoted or a double-quoted string.
+func spellings(text string) []string {
+	list := []string{text}
 	for _, quote := range []string{`'`, `"`} {
-		escaped := strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\t", `\t`, quote, `\`+quote).Replace(msgid)
+		escaped := strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\t", `\t`, quote, `\`+quote).Replace(text)
 		if !slices.Contains(list, escaped) {
 			list = append(list, escaped)
 		}
@@ -285,39 +282,117 @@ func clip(line string) string {
 	return line[:cut] + "…"
 }
 
-// loadFiles reads the text files of the project. Git lists them when the
-// project is a repository, which leaves out everything it ignores.
-func loadFiles(root string) []file {
-	paths := gitFiles(root)
-	if paths == nil {
-		paths = walkFiles(root)
+// list finds out which files the project has.
+func (f *Finder) list() {
+	root, err := os.OpenRoot(f.Root)
+	if err != nil {
+		return
 	}
-
-	files := make([]file, len(paths))
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, 16)
-	for i, path := range paths {
-		wg.Add(1)
-		slots <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-slots }()
-			if source, ok := readFile(root, path); ok {
-				files[i] = *source
-			}
-		}()
+	f.root = root
+	f.files = map[string]*file{}
+	f.paths = gitFiles(f.Root)
+	if f.paths == nil {
+		f.paths = walkFiles(f.Root)
 	}
-	wg.Wait()
-	return slices.DeleteFunc(files, func(f file) bool { return f.path == "" })
 }
 
+// file returns a file of the project by its path relative to Root, or nil
+// when the project has no such text file.
+func (f *Finder) file(path string) *file {
+	if !slices.Contains(f.paths, path) {
+		return nil
+	}
+	source, isRead := f.files[path]
+	if !isRead {
+		source = f.read(path)
+		f.files[path] = source
+	}
+	return source
+}
+
+// everyFile reads all files of the project.
+func (f *Finder) everyFile() []*file {
+	f.readAll.Do(func() {
+		read := make([]*file, len(f.paths))
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, 16)
+		for i, path := range f.paths {
+			wg.Add(1)
+			slots <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				read[i] = f.read(path)
+			}()
+		}
+		wg.Wait()
+
+		for i, path := range f.paths {
+			f.files[path] = read[i]
+			if read[i] != nil {
+				f.all = append(f.all, read[i])
+			}
+		}
+	})
+	return f.all
+}
+
+// skippedExtensions are catalogs themselves and files that hold no code.
+var skippedExtensions = []string{".po", ".pot", ".mo", ".map", ".lock", ".svg", ".sum"}
+
+// read loads a text file of the project. It is opened through the root, so
+// that neither the path nor a symbolic link can lead out of the project.
+func (f *Finder) read(path string) *file {
+	if slices.Contains(skippedExtensions, filepath.Ext(path)) {
+		return nil
+	}
+	handle, err := f.root.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer handle.Close()
+	if info, err := handle.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
+		return nil
+	}
+	data, err := io.ReadAll(handle)
+	if err != nil || bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
+		return nil
+	}
+	text := string(data)
+	return &file{
+		path:      filepath.Join(f.Root, path),
+		text:      text,
+		lines:     strings.Split(text, "\n"),
+		generated: isGenerated(text),
+	}
+}
+
+// isGenerated recognises the notice that generators put at the top of a file.
+func isGenerated(text string) bool {
+	head := text[:min(len(text), 400)]
+	for _, mark := range []string{"DO NOT EDIT", "auto-generated", "autogenerated", "@generated"} {
+		if strings.Contains(head, mark) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitFiles lists the files of the repository at root that git does not
+// ignore, or returns nil when root is no repository.
 func gitFiles(root string) []string {
 	out, err := exec.Command("git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
 	if err != nil {
 		return nil
 	}
-	return strings.Split(strings.TrimRight(string(out), "\x00"), "\x00")
+	var paths []string
+	for path := range strings.SplitSeq(strings.TrimRight(string(out), "\x00"), "\x00") {
+		paths = append(paths, filepath.FromSlash(path))
+	}
+	return paths
 }
+
+var skippedDirs = []string{".git", "node_modules", "vendor", "dist", "build", "target", "coverage"}
 
 func walkFiles(root string) []string {
 	var paths []string
@@ -337,40 +412,4 @@ func walkFiles(root string) []string {
 		return nil
 	})
 	return paths
-}
-
-var skippedDirs = []string{".git", "node_modules", "vendor", "dist", "build", "target", "coverage"}
-
-// skippedExtensions are catalogs themselves and files that hold no code.
-var skippedExtensions = []string{".po", ".pot", ".mo", ".map", ".lock", ".svg", ".sum"}
-
-func readFile(root, path string) (*file, bool) {
-	if slices.Contains(skippedExtensions, filepath.Ext(path)) {
-		return nil, false
-	}
-	full := path
-	if !filepath.IsAbs(path) {
-		full = filepath.Join(root, path)
-	}
-	info, err := os.Stat(full)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
-		return nil, false
-	}
-	data, err := os.ReadFile(full)
-	if err != nil || bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
-		return nil, false
-	}
-	text := string(data)
-	return &file{path: full, text: text, generated: isGenerated(text)}, true
-}
-
-// isGenerated recognises the notice that generators put at the top of a file.
-func isGenerated(text string) bool {
-	head := text[:min(len(text), 400)]
-	for _, mark := range []string{"DO NOT EDIT", "auto-generated", "autogenerated", "@generated"} {
-		if strings.Contains(head, mark) {
-			return true
-		}
-	}
-	return false
 }

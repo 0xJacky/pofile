@@ -29,7 +29,7 @@ func FuzzParse(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, input, translation string) {
-		file, err := Parse([]byte(input))
+		file, err := Parse(input)
 		if err != nil {
 			return
 		}
@@ -49,7 +49,7 @@ func FuzzParse(f *testing.F) {
 		}
 
 		// What was written must read back as what was set.
-		again, err := Parse(file.Bytes())
+		again, err := Parse(string(file.Bytes()))
 		if err != nil {
 			t.Fatalf("the edited catalog does not parse: %v\n%q", err, file.Bytes())
 		}
