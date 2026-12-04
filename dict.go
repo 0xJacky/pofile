@@ -31,6 +31,16 @@ var (
 	ErrInvalidArgument = errors.New("invalid argument type")
 )
 
+// toString renders a value as text. Lists and maps, which have no plain
+// text form, are rendered as JSON.
+func toString(v any) string {
+	if text, err := cast.ToStringE(v); err == nil {
+		return text
+	}
+	data, _ := json.Marshal(v)
+	return string(data)
+}
+
 // getPluralForm returns the appropriate form based on count and available forms
 func getPluralForm(forms []string, count int) string {
 	if count == 1 && len(forms) > 0 {
@@ -67,7 +77,7 @@ func (d Dict) Translate(key string, args ...any) (string, error) {
 
 	// No arguments case - return the message string directly
 	if len(args) == 0 {
-		return cast.ToString(msgStr), nil
+		return toString(msgStr), nil
 	}
 
 	// Process placeholder replacement with single map argument
@@ -75,7 +85,7 @@ func (d Dict) Translate(key string, args ...any) (string, error) {
 		// Handle string array case
 		if strs, ok := args[0].([]string); ok {
 			if len(strs) == 0 {
-				return cast.ToString(msgStr), &TranslateError{
+				return toString(msgStr), &TranslateError{
 					Type:    "empty_string_array",
 					Message: "string array is empty",
 					Err:     ErrInvalidArgument,
@@ -85,7 +95,7 @@ func (d Dict) Translate(key string, args ...any) (string, error) {
 		}
 
 		// Replace placeholders with any type of data
-		return replacePlaceholders(cast.ToString(msgStr), args[0])
+		return replacePlaceholders(toString(msgStr), args[0])
 	}
 
 	// Handle plurality cases
@@ -94,7 +104,7 @@ func (d Dict) Translate(key string, args ...any) (string, error) {
 	}
 
 	// Unhandled case
-	return cast.ToString(msgStr), &TranslateError{
+	return toString(msgStr), &TranslateError{
 		Type:    "invalid_argument",
 		Message: fmt.Sprintf("unexpected argument pattern with %d arguments", len(args)),
 		Err:     ErrInvalidArgument,
@@ -147,7 +157,7 @@ func replacePlaceholders(text string, data any) (string, error) {
 	result := re.ReplaceAllStringFunc(text, func(match string) string {
 		key := match[2 : len(match)-1] // Extract key from %{key}
 		if val, ok := jsonMap[key]; ok {
-			return cast.ToString(val)
+			return toString(val)
 		}
 		return match
 	})
@@ -162,7 +172,7 @@ func handlePlurality(msgStr any, args []any) (string, error) {
 	// Case: nil/string, count
 	if len(args) == 2 {
 		if !isStrArray {
-			return cast.ToString(msgStr), &TranslateError{
+			return toString(msgStr), &TranslateError{
 				Type:    "invalid_message_format",
 				Message: "message is not a string array for plurality handling",
 				Err:     ErrInvalidArgument,
@@ -170,7 +180,7 @@ func handlePlurality(msgStr any, args []any) (string, error) {
 		}
 
 		if len(strs) == 0 {
-			return cast.ToString(msgStr), &TranslateError{
+			return toString(msgStr), &TranslateError{
 				Type:    "empty_string_array",
 				Message: "message string array is empty",
 				Err:     ErrInvalidArgument,
@@ -183,7 +193,7 @@ func handlePlurality(msgStr any, args []any) (string, error) {
 	}
 
 	// This should never happen given our caller checks
-	return cast.ToString(msgStr), &TranslateError{
+	return toString(msgStr), &TranslateError{
 		Type:    "invalid_argument",
 		Message: "unexpected plurality pattern",
 		Err:     ErrInvalidArgument,
