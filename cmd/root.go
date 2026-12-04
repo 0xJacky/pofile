@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 
 	"github.com/spf13/cobra"
 )
@@ -31,15 +32,31 @@ A message has the same <id> in every catalog, and any unique prefix of it is
 accepted. Narrow a directory down with --lang or --exclude, for example
 "--exclude en" when en.po only mirrors the source text.`
 
+// version is set by the release build. Other builds report the version of
+// the module they were built from.
+var version string
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "(devel)"
+}
+
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "pofile",
 		Short:         "Read and edit gettext PO catalogs",
 		Long:          rootHelp,
+		Version:       buildVersion(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
+	root.SetVersionTemplate("{{.Version}}\n")
 	root.AddCommand(
 		newStatsCmd(),
 		newListCmd(),

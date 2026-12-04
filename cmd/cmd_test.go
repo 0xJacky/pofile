@@ -682,3 +682,9 @@ func TestShowDoesNotFollowReferencesOutOfTheProject(t *testing.T) {
 	assert.Contains(t, out, "code: not found")
 	assert.NotContains(t, out, "password")
 }
+
+func TestVersion(t *testing.T) {
+	out, err := run(t, "", "--version")
+	require.NoError(t, err)
+	assert.Equal(t, "(devel)\n", out)
+}
