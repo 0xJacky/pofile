@@ -180,3 +180,75 @@ msgstr "打开"
 	assert.Equal(t, "key_not_found", tErr.Type)
 	assert.Equal(t, "Open", result)
 }
+
+func TestParseTextKeepsEntriesApart(t *testing.T) {
+	p, err := ParseText(`msgid ""
+msgstr ""
+"Language: de\n"
+
+# A comment that ends with a "quote"
+#. Shown in the "File" menu,
+#: src/App.vue:12 src/Menu.vue:7,
+#: src/Other.vue:3
+#, c-format, fuzzy
+msgid "Open"
+msgstr ""
+
+#, fuzzy
+#| msgid "Old text"
+msgid "New text"
+msgstr "Alter Text"
+
+msgid "Path C:\\new"
+msgstr "Pfad C:\\new\n"
+
+#, fuzzy
+#~ msgid "Gone"
+#~ msgstr "Weg"
+`)
+	assert.NoError(t, err)
+	assert.Equal(t, "de", p.Header.Language)
+
+	assert.Equal(t, []Item{
+		{
+			TranslatorComments: []string{`A comment that ends with a "quote"`},
+			ExtractedComments:  []string{`Shown in the "File" menu,`},
+			Reference:          []string{"src/App.vue:12 src/Menu.vue:7", "src/Other.vue:3"},
+			Flags:              []string{"c-format", "fuzzy"},
+			MsgId:              "Open",
+			// The comments of the next entry are not part of this msgstr.
+			MsgStr: []string{""},
+		},
+		{Flags: []string{"fuzzy"}, MsgId: "New text", MsgStr: []string{"Alter Text"}},
+		// An escaped backslash does not start a line break, and the flag of
+		// the obsolete entry below does not make this one fuzzy.
+		{MsgId: `Path C:\new`, MsgStr: []string{"Pfad C:\\new\n"}},
+	}, p.Items)
+
+	assert.Equal(t, Dict{`Path C:\new`: "Pfad C:\\new\n"}, p.ToDict())
+}
+
+func TestParseTextWithoutHeader(t *testing.T) {
+	p, err := ParseText("msgid \"Hi\"\r\nmsgstr \"Hallo\"\r\n")
+	assert.NoError(t, err)
+	assert.Equal(t, Header{}, p.Header)
+	assert.Nil(t, p.Header.Get("Language"))
+	assert.Equal(t, Dict{"Hi": "Hallo"}, p.ToDict())
+
+	p, err = ParseText("")
+	assert.NoError(t, err)
+	assert.Empty(t, p.Items)
+
+	// A header line without a name belongs to no field.
+	p, err = ParseText("msgid \"\"\nmsgstr \": odd\\nLanguage: de\\n\"\n")
+	assert.NoError(t, err)
+	assert.Equal(t, "de", p.Header.Language)
+}
+
+func TestParseTextReportsMalformedCatalogs(t *testing.T) {
+	_, err := ParseText("msgid \"Hi\"\nmsgstr Hallo\n")
+	assert.EqualError(t, err, "line 2: msgstr: expected a quoted string, got Hallo")
+
+	_, err = Parse("test_data/missing.po")
+	assert.ErrorContains(t, err, "parse read file error")
+}
