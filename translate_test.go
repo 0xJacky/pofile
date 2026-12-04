@@ -88,6 +88,12 @@ func TestTranslateComplex(t *testing.T) {
 		assert.Contains(t, result, "选项B", "Should contain option B")
 		assert.Contains(t, result, "选项C", "Should contain option C")
 	})
+
+	t.Run("Plural message without a count", func(t *testing.T) {
+		result, err := Dict{"apple": []string{"苹果", "苹果们"}}.Translate("apple")
+		assert.NoError(t, err)
+		assert.Equal(t, `["苹果","苹果们"]`, result)
+	})
 }
 
 func TestTranslateErrors(t *testing.T) {
