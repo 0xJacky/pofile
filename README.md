@@ -267,7 +267,14 @@ type Item struct {
 ```go
 // Parse a .po file at the specified path
 func Parse(path string) (p *Pofile, err error)
+
+// Parse the text of a .po file
+func ParseText(text string) (p *Pofile, err error)
 ```
+
+Obsolete entries (`#~`) are left out. A malformed catalog is rejected with an
+error that names the line, for example `line 12: msgstr: expected a quoted
+string, got Hallo`.
 
 ## License
 
