@@ -2,6 +2,7 @@ package source
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -140,13 +141,18 @@ func TestFindFollowsReferences(t *testing.T) {
 		"src/other.ts": "const b = t('Save')\n",
 	})
 
-	// The line of the first reference is stale and the text of the second
-	// is not in the file, so its line is all there is to go by.
-	usage := f.Find(Query{MsgID: "Save", References: []string{"src/a.ts:1 src/b.ts:2", "src/gone.ts:9"}}, 0, 10)
-	assert.Equal(t, []string{"src/a.ts:4", "src/b.ts:2"}, places(f, usage))
+	// The line of the first location is stale, and the other two files do
+	// not hold the text or do not exist.
+	usage := f.Find(Query{MsgID: "Save", Locations: []string{"src/a.ts:1", "src/b.ts:2", "src/gone.ts:9"}}, 0, 10)
+	assert.Equal(t, []string{"src/a.ts:4"}, places(f, usage))
+
+	// A text that is in none of the files it is recorded for is shown
+	// where the catalog says it is.
+	usage = f.Find(Query{MsgID: "Changed since", Locations: []string{"src/b.ts:2", "src/b.ts:99"}}, 0, 10)
+	assert.Equal(t, []string{"src/b.ts:2"}, places(f, usage))
 
 	// References that lead nowhere fall back to the search.
-	usage = f.Find(Query{MsgID: "Save", References: []string{"src/gone.ts:9"}}, 0, 10)
+	usage = f.Find(Query{MsgID: "Save", Locations: []string{"src/gone.ts:9"}}, 0, 10)
 	assert.Equal(t, []string{"src/a.ts:4", "src/other.ts:1"}, places(f, usage))
 }
 
@@ -158,4 +164,39 @@ func TestFindClipsLongLines(t *testing.T) {
 	assert.True(t, strings.HasSuffix(line, "…"))
 	assert.LessOrEqual(t, len(line), maxLineLength+len("…"))
 	assert.True(t, strings.HasPrefix(line, "t('Save')é"))
+}
+
+// A catalog may come from someone else, so what it refers to must not make
+// the finder read anything but the code of the project.
+func TestFindReadsOnlyTheProject(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("'token'\n"), 0o644))
+
+	f := project(t, map[string]string{"src/a.ts": "one\ntwo\n", "locale/de.po": "msgid \"token\"\n"})
+	require.NoError(t, os.Symlink(secret, filepath.Join(f.Root, "link.txt")))
+	relative, err := filepath.Rel(f.Root, secret)
+	require.NoError(t, err)
+
+	for _, location := range []string{secret + ":1", relative + ":1", "src/../" + relative + ":1", "link.txt:1", "locale/de.po:1"} {
+		usage := f.Find(Query{MsgID: "token", Locations: []string{location}}, 1, 10)
+		assert.Zero(t, usage.Total, location)
+	}
+}
+
+func TestFindLeavesOutWhatGitIgnores(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	f := project(t, map[string]string{
+		".gitignore":  ".env\ndist/\n",
+		".env":        "KEY='token'\n",
+		"dist/app.js": "t('token')\n",
+		"src/app.ts":  "t('token')\n",
+	})
+	require.NoError(t, exec.Command("git", "-C", f.Root, "init", "--quiet").Run())
+
+	usage := f.Find(Query{MsgID: "token", Locations: []string{".env:1", ".git/config:1"}}, 0, 10)
+
+	assert.Equal(t, []string{"src/app.ts:1"}, places(f, usage))
 }

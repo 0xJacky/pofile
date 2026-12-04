@@ -26,9 +26,6 @@ const (
 
 // Entry is one message of a catalog.
 type Entry struct {
-	// ID identifies the message by its context and msgid. It is the same in
-	// every catalog that holds the message.
-	ID          string
 	Msgctxt     string
 	MsgID       string
 	MsgIDPlural string
@@ -72,7 +69,7 @@ func Load(path string) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := Parse(data)
+	f, err := Parse(string(data))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -157,12 +154,22 @@ func (f *File) NPlurals() int {
 	return n
 }
 
-// SetTranslation replaces the translation of e and its fuzzy flag.
-func (f *File) SetTranslation(e *Entry, msgstr []string, fuzzy bool) {
-	e.MsgStr = slices.Clone(msgstr)
-	if !e.IsPlural() {
-		e.MsgStr = []string{strings.Join(msgstr, "")}
+// SetTranslation replaces the translation of e and its fuzzy flag, and
+// reports whether that changed anything. A plural message takes one msgstr
+// per plural form and any other message exactly one. A blank msgstr removes
+// the translation, whatever the number of forms.
+func (f *File) SetTranslation(e *Entry, msgstr []string, fuzzy bool) (changed bool, err error) {
+	switch {
+	case Blank(msgstr):
+		msgstr = make([]string, max(len(e.MsgStr), 1))
+	case !e.IsPlural() && len(msgstr) != 1:
+		return false, fmt.Errorf("the message has no plural forms, but %d msgstr were given", len(msgstr))
 	}
+	if slices.Equal(msgstr, e.MsgStr) && fuzzy == e.IsFuzzy() {
+		return false, nil
+	}
+
+	e.MsgStr = slices.Clone(msgstr)
 	e.tail = renderTranslation(e.IsPlural(), e.MsgStr)
 	for i := range e.tail {
 		e.tail[i] += f.lineEnd
@@ -170,9 +177,25 @@ func (f *File) SetTranslation(e *Entry, msgstr []string, fuzzy bool) {
 	if fuzzy != e.IsFuzzy() {
 		e.setFuzzy(fuzzy, f.lineEnd)
 	}
+	return true, nil
 }
 
-// MessageID derives the ID of a message from its context and msgid.
+// Count tells how many messages of the catalog have each status.
+func (f *File) Count() map[Status]int {
+	count := map[Status]int{}
+	for _, e := range f.Entries {
+		count[e.Status()]++
+	}
+	return count
+}
+
+// Blank reports whether msgstr holds no text at all.
+func Blank(msgstr []string) bool {
+	return !slices.ContainsFunc(msgstr, func(form string) bool { return form != "" })
+}
+
+// MessageID derives the ID of a message from its context and msgid. It is
+// the same in every catalog that holds the message.
 func MessageID(msgctxt, msgid string) string {
 	key := msgid
 	if msgctxt != "" {
@@ -182,7 +205,14 @@ func MessageID(msgctxt, msgid string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func (e *Entry) ID() string { return MessageID(e.Msgctxt, e.MsgID) }
+
 func (e *Entry) IsPlural() bool { return e.MsgIDPlural != "" }
+
+// Locations lists the "path:line" places that the references name.
+func (e *Entry) Locations() []string {
+	return strings.Fields(strings.Join(e.References, " "))
+}
 
 func (e *Entry) IsFuzzy() bool { return slices.Contains(e.Flags, "fuzzy") }
 
@@ -204,18 +234,13 @@ func (e *Entry) setFuzzy(fuzzy bool, lineEnd string) {
 		e.Flags = append([]string{"fuzzy"}, e.Flags...)
 	}
 
-	var head []string
-	for _, line := range e.head {
-		isFlags := strings.HasPrefix(line, "#,")
-		isPrevious := strings.HasPrefix(line, "#|")
-		if isFlags || (isPrevious && !fuzzy) {
-			continue
-		}
-		head = append(head, line)
-	}
+	isPrevious := func(line string) bool { return marker(view(line)) == "#|" }
+	head := slices.DeleteFunc(slices.Clone(e.head), func(line string) bool {
+		return marker(view(line)) == "#," || (isPrevious(line) && !fuzzy)
+	})
 	if len(e.Flags) > 0 {
 		flags := "#, " + strings.Join(e.Flags, ", ") + lineEnd
-		at := slices.IndexFunc(head, func(line string) bool { return strings.HasPrefix(line, "#|") })
+		at := slices.IndexFunc(head, isPrevious)
 		if at < 0 {
 			at = len(head)
 		}

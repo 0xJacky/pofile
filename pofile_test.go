@@ -252,3 +252,32 @@ func TestParseTextReportsMalformedCatalogs(t *testing.T) {
 	_, err = Parse("test_data/missing.po")
 	assert.ErrorContains(t, err, "parse read file error")
 }
+
+func TestToDictShapes(t *testing.T) {
+	p, err := ParseText(`msgid ""
+msgstr ""
+"Language: ru\n"
+
+msgid "%{n} file"
+msgid_plural "%{n} files"
+msgstr[0] "%{n} файл"
+msgstr[1] "%{n} файла"
+msgstr[2] "%{n} файлов"
+
+#, fuzzy
+msgid "Draft"
+msgstr "Черновик"
+
+msgid "Untranslated"
+msgstr ""
+
+msgid "Template only"
+`)
+	assert.NoError(t, err)
+
+	assert.Equal(t, Dict{
+		"%{n} file":     []string{"%{n} файл", "%{n} файла", "%{n} файлов"},
+		"Untranslated":  "",
+		"Template only": nil,
+	}, p.ToDict())
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -92,7 +93,11 @@ func newApplyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return report(cmd, c.apply(edits, force, dryRun), asJSON)
+			result, err := c.apply(edits, force, dryRun)
+			if err != nil {
+				return err
+			}
+			return report(cmd, result, asJSON)
 		},
 	}
 	selected.addFlags(cmd)
@@ -129,7 +134,11 @@ choice for several messages or for texts that are awkward to quote in a shell.`,
 				return err
 			}
 			edits := []edit{{label: "set", id: args[1], lang: lang, msgstr: args[2:], fuzzy: fuzzy}}
-			return report(cmd, c.apply(edits, force, false), asJSON)
+			result, err := c.apply(edits, force, false)
+			if err != nil {
+				return err
+			}
+			return report(cmd, result, asJSON)
 		},
 	}
 	cmd.Flags().StringVarP(&lang, "lang", "l", "", "the language to write, when <path> is a directory")
@@ -187,7 +196,7 @@ func readEdits(reader io.Reader) ([]edit, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", label, err)
 		}
-		for _, lang := range slices.Sorted(mapKeys(byLang)) {
+		for _, lang := range slices.Sorted(maps.Keys(byLang)) {
 			edits = append(edits, edit{
 				label: label, id: it.ID, msgid: it.MsgID, msgctxt: it.Msgctxt,
 				lang: lang, msgstr: byLang[lang], fuzzy: it.Fuzzy,
@@ -242,32 +251,22 @@ func decodeForms(raw json.RawMessage) ([]string, error) {
 	return forms, err
 }
 
-func mapKeys[V any](m map[string]V) func(yield func(string) bool) {
-	return func(yield func(string) bool) {
-		for key := range m {
-			if !yield(key) {
-				return
-			}
-		}
-	}
-}
-
 // apply writes the edits that pass the checks and saves the files they
 // changed.
-func (c *catalogs) apply(edits []edit, force, dryRun bool) applyResult {
+func (c *catalogs) apply(edits []edit, force, dryRun bool) (applyResult, error) {
 	result := applyResult{Failed: []applyReport{}, Warnings: []applyReport{}, Files: []string{}, DryRun: dryRun}
-	var changed []*catalog.File
+	var written []*catalog.File
 
 	for _, ed := range edits {
 		entry := applyReport{Item: ed.label, Lang: ed.lang}
-		fail := func(format string, args ...any) {
-			entry.Message = fmt.Sprintf(format, args...)
+		fail := func(message string) {
+			entry.Message = message
 			result.Failed = append(result.Failed, entry)
 		}
 
 		f, err := c.file(ed.lang)
 		if err != nil {
-			fail("%v", err)
+			fail(err.Error())
 			continue
 		}
 		entry.Lang = f.Lang()
@@ -279,24 +278,20 @@ func (c *catalogs) apply(edits []edit, force, dryRun bool) applyResult {
 			m, err = c.find(ed.id)
 		}
 		if err != nil {
-			fail("%v", err)
+			fail(err.Error())
 			continue
 		}
 		entry.ID = c.shortID(m)
 		e := m.entries[f]
 		if e == nil {
-			fail("the message is not in %s", f.Path)
+			fail("the message is not in " + f.Path)
 			continue
 		}
 
-		// Removing a translation needs no check and one empty string will
-		// do for every plural form.
-		msgstr := ed.msgstr
-		if strings.Join(msgstr, "") == "" {
-			msgstr = make([]string, max(len(e.MsgStr), 1))
-		} else {
+		// Removing a translation needs no check.
+		if !catalog.Blank(ed.msgstr) {
 			var errs []string
-			for _, problem := range catalog.Check(e, msgstr, f.NPlurals()) {
+			for _, problem := range catalog.Check(e, ed.msgstr, f.NPlurals()) {
 				if problem.Warning {
 					warning := entry
 					warning.Message = problem.Message
@@ -306,32 +301,34 @@ func (c *catalogs) apply(edits []edit, force, dryRun bool) applyResult {
 				}
 			}
 			if len(errs) > 0 && !force {
-				fail("%s", strings.Join(errs, "; "))
+				fail(strings.Join(errs, "; "))
 				continue
 			}
 		}
 
-		if slices.Equal(msgstr, e.MsgStr) && ed.fuzzy == e.IsFuzzy() {
+		changed, err := f.SetTranslation(e, ed.msgstr, ed.fuzzy)
+		switch {
+		case err != nil:
+			fail(err.Error())
+		case !changed:
 			result.Unchanged++
-			continue
-		}
-		f.SetTranslation(e, msgstr, ed.fuzzy)
-		result.Applied++
-		if !slices.Contains(changed, f) {
-			changed = append(changed, f)
+		default:
+			result.Applied++
+			if !slices.Contains(written, f) {
+				written = append(written, f)
+			}
 		}
 	}
 
-	for _, f := range changed {
+	for _, f := range written {
 		if !dryRun {
 			if err := f.Save(); err != nil {
-				result.Failed = append(result.Failed, applyReport{Item: "save", Lang: f.Lang(), Message: err.Error()})
-				continue
+				return result, err
 			}
 		}
 		result.Files = append(result.Files, f.Path)
 	}
-	return result
+	return result, nil
 }
 
 // report prints the outcome of apply and fails the command when a

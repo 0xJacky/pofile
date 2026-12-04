@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
@@ -59,14 +60,14 @@ func Check(e *Entry, msgstr []string, nplurals int) []Problem {
 		}
 		used := placeholders(form)
 		if unknown := without(used, source); len(unknown) > 0 {
-			report("placeholder", "%s not in the source text (it has: %s)", strings.Join(unknown, " "), orNone(source))
+			report("placeholder", "%s not in the source text (it has: %s)", strings.Join(unknown, " "), cmp.Or(strings.Join(source, " "), "none"))
 		}
 		// A plural form may leave out the count, so only a message without
 		// plural forms has to use every placeholder.
 		if missing := without(source, used); len(missing) > 0 && !e.IsPlural() {
 			report("placeholder", "%s missing from the translation", strings.Join(missing, " "))
 		}
-		if broken := brokenPlaceholderPattern.FindString(form); broken != "" {
+		if broken := brokenPlaceholderPattern.FindString(form); broken != "" && strings.Contains(form, "{") {
 			report("placeholder", "malformed placeholder %q", broken)
 		}
 
@@ -88,6 +89,10 @@ func Check(e *Entry, msgstr []string, nplurals int) []Problem {
 }
 
 func placeholders(s string) []string {
+	// Most texts have none, and the pattern is slow to say so.
+	if !strings.ContainsAny(s, "%{") {
+		return nil
+	}
 	var found []string
 	for _, match := range placeholderPattern.FindAllString(s, -1) {
 		if match != "%%" && !slices.Contains(found, match) {
@@ -105,13 +110,6 @@ func without(a, b []string) []string {
 		}
 	}
 	return rest
-}
-
-func orNone(list []string) string {
-	if len(list) == 0 {
-		return "none"
-	}
-	return strings.Join(list, " ")
 }
 
 // edgeSpace tells whether s starts and whether it ends with a space.

@@ -3,6 +3,8 @@ package catalog
 import (
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 )
@@ -10,7 +12,8 @@ import (
 // pageWidth is the line width GNU gettext wraps PO files to.
 const pageWidth = 79
 
-// renderTranslation formats the msgstr lines of a message.
+// renderTranslation formats the msgstr lines of a message. A message that
+// is not plural has exactly one msgstr.
 func renderTranslation(plural bool, msgstr []string) []string {
 	if !plural {
 		return renderField("msgstr", msgstr[0])
@@ -89,17 +92,29 @@ func segments(text string) []string {
 // follows a newer Unicode line breaking algorithm than uniseg, so a few
 // breaks that uniseg offers are refused here: inside an escape, before the
 // line break that ends the text, after a hyphen that starts a word (as in
-// "nginx -V") and between punctuation and the digit it introduces (as in
-// "proxy_cache:10m").
+// "nginx -V", rule LB20a) and between punctuation and the digit it
+// introduces (as in "proxy_cache:10m", rule LB25).
 func mayBreak(before, after string) bool {
 	backslashes := len(before) - len(strings.TrimRight(before, `\`))
 	if backslashes%2 == 1 || after == `\n` {
 		return false
 	}
-	if word, isHyphen := strings.CutSuffix(before, "-"); isHyphen && (word == "" || strings.HasSuffix(word, " ")) {
-		return false
+
+	next, _ := utf8.DecodeRuneInString(after)
+	for _, hyphen := range []string{"-", "\u2010"} {
+		word, isHyphen := strings.CutSuffix(before, hyphen)
+		startsWord := word == "" || strings.HasSuffix(word, " ") || strings.HasSuffix(word, "\u00a0")
+		if isHyphen && startsWord && isAlphabetic(next) {
+			return false
+		}
 	}
-	return !(strings.ContainsRune(",.:;", rune(before[len(before)-1])) && after[0] >= '0' && after[0] <= '9')
+	return !(strings.ContainsRune(",.:;", rune(before[len(before)-1])) && next >= '0' && next <= '9')
+}
+
+// isAlphabetic reports whether r is a letter of an alphabet. Ideographs and
+// syllables, which are wide, may start a line of their own.
+func isAlphabetic(r rune) bool {
+	return unicode.IsLetter(r) && uniseg.StringWidth(string(r)) == 1
 }
 
 var escaper = strings.NewReplacer(

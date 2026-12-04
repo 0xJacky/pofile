@@ -166,13 +166,7 @@ func (c *catalogs) sourceLanguage() string {
 	var empty []string
 	anyDone := false
 	for _, f := range c.files {
-		untranslated := 0
-		for _, e := range f.Entries {
-			if e.Status() == catalog.Untranslated {
-				untranslated++
-			}
-		}
-		switch share := float64(untranslated) / float64(max(len(f.Entries), 1)); {
+		switch share := float64(f.Count()[catalog.Untranslated]) / float64(max(len(f.Entries), 1)); {
 		case share > 0.9:
 			empty = append(empty, f.Lang())
 		case share < 0.5:
@@ -207,7 +201,7 @@ func (c *catalogs) matches(m *message, pattern *regexp.Regexp) bool {
 func (c *catalogs) translations(m *message) map[string][]string {
 	result := map[string][]string{}
 	for _, f := range c.files {
-		if e := m.entries[f]; e != nil && strings.Join(e.MsgStr, "") != "" {
+		if e := m.entries[f]; e != nil && !catalog.Blank(e.MsgStr) {
 			result[f.Lang()] = e.MsgStr
 		}
 	}

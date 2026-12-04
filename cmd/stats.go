@@ -31,18 +31,15 @@ func newStatsCmd() *cobra.Command {
 			}
 			var stats []fileStats
 			for _, f := range c.files {
-				s := fileStats{Lang: f.Lang(), File: f.Path, Total: len(f.Entries)}
-				for _, e := range f.Entries {
-					switch e.Status() {
-					case catalog.Translated:
-						s.Translated++
-					case catalog.Untranslated:
-						s.Untranslated++
-					case catalog.Fuzzy:
-						s.Fuzzy++
-					}
-				}
-				stats = append(stats, s)
+				count := f.Count()
+				stats = append(stats, fileStats{
+					Lang:         f.Lang(),
+					File:         f.Path,
+					Total:        len(f.Entries),
+					Translated:   count[catalog.Translated],
+					Untranslated: count[catalog.Untranslated],
+					Fuzzy:        count[catalog.Fuzzy],
+				})
 			}
 			if asJSON {
 				return writeJSON(cmd, stats)

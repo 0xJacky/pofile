@@ -19,7 +19,8 @@ code that uses it.
 
 The code is found through the "#:" references of the message. Catalogs that
 were extracted without references are covered too: the source files are
-searched for the text instead. Files that git ignores are left out.`
+searched for the text instead. Only files of the project are read: the ones
+git knows of and does not ignore, whatever a reference points to.`
 
 type shownMessage struct {
 	ID           string              `json:"id"`
@@ -32,18 +33,9 @@ type shownMessage struct {
 	Fuzzy        []string            `json:"fuzzy,omitempty"`
 	Translations map[string][]string `json:"translations,omitempty"`
 	// PluralForms is how many msgstr each language takes, for a plural message.
-	PluralForms map[string]int `json:"plural_forms,omitempty"`
-	Uses        int            `json:"uses"`
-	Code        []codeSnippet  `json:"code,omitempty"`
-}
-
-type codeSnippet struct {
-	File      string   `json:"file"`
-	Generated bool     `json:"generated,omitempty"`
-	Loose     bool     `json:"loose,omitempty"`
-	Start     int      `json:"start"`
-	Hits      []int    `json:"hits"`
-	Lines     []string `json:"lines"`
+	PluralForms map[string]int   `json:"plural_forms,omitempty"`
+	Uses        int              `json:"uses"`
+	Code        []source.Snippet `json:"code,omitempty"`
 }
 
 func newShowCmd() *cobra.Command {
@@ -74,27 +66,23 @@ func newShowCmd() *cobra.Command {
 				messages = append(messages, m)
 			}
 
-			if root == "" {
-				root = projectRoot(c.files[0].Path)
+			var finder *source.Finder
+			if !noCode {
+				if root == "" {
+					root = projectRoot(c.files[0].Path)
+				}
+				finder = &source.Finder{Root: root}
 			}
-			finder := &source.Finder{Root: root}
 
 			var shown []shownMessage
 			for _, m := range messages {
 				s := c.show(m)
-				if !noCode {
+				if finder != nil {
 					usage := finder.Find(c.query(m), context, maxUses)
-					s.Uses = usage.Total
-					for _, snippet := range usage.Snippets {
-						s.Code = append(s.Code, codeSnippet{
-							File:      displayPath(snippet.File),
-							Generated: snippet.Generated,
-							Loose:     snippet.Loose,
-							Start:     snippet.Start,
-							Hits:      snippet.Hits,
-							Lines:     snippet.Lines,
-						})
+					for i := range usage.Snippets {
+						usage.Snippets[i].File = displayPath(usage.Snippets[i].File)
 					}
+					s.Uses, s.Code = usage.Total, usage.Snippets
 				}
 				shown = append(shown, s)
 			}
@@ -151,7 +139,7 @@ func (c *catalogs) show(m *message) shownMessage {
 
 // query describes m for the lookup of its uses.
 func (c *catalogs) query(m *message) source.Query {
-	q := source.Query{MsgID: m.source.MsgID, Msgctxt: m.source.Msgctxt, References: m.source.References}
+	q := source.Query{MsgID: m.source.MsgID, Msgctxt: m.source.Msgctxt, Locations: m.source.Locations()}
 	for _, other := range c.messages {
 		if other != m && other.source.MsgID == q.MsgID && other.source.Msgctxt != "" {
 			q.OtherContexts = append(q.OtherContexts, other.source.Msgctxt)
@@ -280,7 +268,7 @@ func displayPath(path string) string {
 		abs = resolved
 	}
 	rel, err := filepath.Rel(cwd, abs)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || !filepath.IsLocal(rel) {
 		return abs
 	}
 	return rel

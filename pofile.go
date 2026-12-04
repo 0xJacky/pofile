@@ -26,14 +26,15 @@ func Parse(path string) (p *Pofile, err error) {
 // ParseText parses a catalog in PO format. Obsolete entries are left out. The
 // error of a malformed catalog names the line that is wrong.
 func ParseText(text string) (p *Pofile, err error) {
-	file, err := catalog.Parse([]byte(text))
+	file, err := catalog.Parse(text)
 	if err != nil {
 		return nil, err
 	}
 
-	p = &Pofile{Header: parseHeader(file.Header)}
+	p = &Pofile{Header: parseHeader(file.Header), Items: make([]Item, 0, len(file.Entries))}
 	for _, entry := range file.Entries {
-		// A context alone does not make a message.
+		// Items never held a message without a msgid, which only a context
+		// tells apart from the header.
 		if entry.MsgID == "" {
 			continue
 		}
