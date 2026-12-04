@@ -20,6 +20,20 @@ on:
       - published
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: ^1.24.2
+
+      - name: Test
+        run: go test ./...
+
   build:
     runs-on: ubuntu-latest
     strategy:
