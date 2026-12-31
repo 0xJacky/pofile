@@ -550,6 +550,22 @@ func TestBuildWritesTranslationsJSON(t *testing.T) {
 	assert.Equal(t, "保存", built["zh_CN"]["Save"])
 }
 
+func TestBuildRejectsDuplicateLanguages(t *testing.T) {
+	workspace(t)
+	t.Chdir("locale")
+	adminPO := strings.Replace(dePO, "Speichern", "Sichern", 1)
+	require.NoError(t, os.WriteFile("admin.po", []byte(adminPO), 0o644))
+
+	_, err := run(t, "", "build", "--file", "admin.po")
+	require.NoError(t, err)
+	previous := read(t, "translations.json")
+
+	_, err = run(t, "", "build", "--dir", ".")
+
+	assert.EqualError(t, err, `admin.po and de.po both map to "de" in translations.json`)
+	assert.Equal(t, previous, read(t, "translations.json"))
+}
+
 func TestCatalogsOfOneLanguageAreRejected(t *testing.T) {
 	workspace(t)
 	require.NoError(t, os.MkdirAll("locale/admin", 0o755))
