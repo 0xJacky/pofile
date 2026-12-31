@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -35,6 +36,7 @@ func newBuildCmd() *cobra.Command {
 
 func buildFromDir(dir string) error {
 	dict := make(pofile.Dict)
+	paths := make(map[string]string)
 	err := filepath.Walk(dir, func(path string, info fs.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -44,7 +46,12 @@ func buildFromDir(dir string) error {
 			if err != nil {
 				return err
 			}
-			dict[p.Header.Language] = p.ToDict()
+			lang := p.Header.Language
+			if previous, ok := paths[lang]; ok {
+				return fmt.Errorf("%s and %s both map to %q in translations.json", previous, path, lang)
+			}
+			paths[lang] = path
+			dict[lang] = p.ToDict()
 		}
 		return nil
 	})
